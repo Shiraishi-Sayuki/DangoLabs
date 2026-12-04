@@ -1,0 +1,26 @@
+[package]
+name = "dango-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ropey.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+regex = "1.11.1"
+tree-sitter = "0.25.10"
+tree-sitter-rust = "0.24.2"
+tree-sitter-kotlin = { git = "https://github.com/fwcd/tree-sitter-kotlin.git", rev = "d6af96d2e23ef0a8ff5ab512864378cf08fba311" }
+tree-sitter-java = "0.23.5"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-json = "0.24.8"
+tree-sitter-toml-ng = { git = "https://github.com/tree-sitter-grammars/tree-sitter-toml.git", rev = "64b56832c2cffe41758f28e05c756a3a98d16f41" }
+tree-sitter-yaml = "0.7.2"
+tree-sitter-md = { git = "https://github.com/tree-sitter-grammars/tree-sitter-markdown.git", rev = "41ff24a6c775492c543b09228aeb98d1cd2b3a0f" }
+tree-sitter-xml = "0.7.0"

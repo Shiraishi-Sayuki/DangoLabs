@@ -1,0 +1,2 @@
+#!/system/bin/sh
+printf '%s\n' 'Hello from a verified DangoLabs package.'

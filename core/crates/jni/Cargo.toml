@@ -1,0 +1,19 @@
+[package]
+name = "dango-jni"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "dango_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dango-editor = { path = "../editor" }
+dango-terminal = { path = "../terminal" }
+dango-package = { path = "../package" }
+jni = "0.21.1"
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true

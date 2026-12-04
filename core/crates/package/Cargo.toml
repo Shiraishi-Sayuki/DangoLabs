@@ -1,0 +1,35 @@
+[package]
+name = "dango-package"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "dango_package"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dango"
+path = "src/bin/dango.rs"
+
+[[bin]]
+name = "dango-repo"
+path = "src/bin/dango-repo.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64 = "0.22.1"
+ed25519-dalek = { version = "2.1.1", features = ["rand_core"] }
+sha2 = "0.10.8"
+hex = "0.4.3"
+semver = { version = "1.0.25", features = ["serde"] }
+tar = "0.4.43"
+reqwest = { version = "0.12.12", default-features = false, features = ["blocking", "rustls-tls"] }
+url = "2.5.4"
+fs2 = "0.4.3"
+clap = { version = "4.5.28", features = ["derive"] }
+walkdir = "2.5.0"

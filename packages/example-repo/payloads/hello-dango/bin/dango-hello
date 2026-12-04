@@ -1,0 +1,3 @@
+#!/system/bin/sh
+: "${PREFIX:?PREFIX must point to the DangoLabs prefix}"
+exec "$PREFIX/libexec/dango-greeter" "$@"

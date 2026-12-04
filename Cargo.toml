@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "core/crates/editor",
+    "core/crates/terminal",
+    "core/crates/package",
+    "core/crates/jni",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "GPL-3.0-only"
+repository = "https://github.com/sayuki320/DangoLabs"
+
+[workspace.dependencies]
+anyhow = "1.0.95"
+libc = "0.2.169"
+parking_lot = "0.12.3"
+ropey = "1.6.1"
+serde = { version = "1.0.217", features = ["derive"] }
+serde_json = "1.0.138"
+thiserror = "2.0.11"
+tracing = "0.1.41"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = "z"
+panic = "unwind"
+strip = "symbols"
+
+[profile.dev]
+panic = "unwind"
