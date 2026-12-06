@@ -23,6 +23,7 @@ class EditorDocument(
     private var handle = 0L
     private var nativeText = initialNativeText
     private var closed = false
+    private var editVersion = 0L
 
     var text by mutableStateOf(TextFieldValue(initialText))
         private set
@@ -48,26 +49,47 @@ class EditorDocument(
     }
 
     suspend fun update(value: TextFieldValue) {
-        text = value
+        val wasDirty = dirty
+        val version = ++editVersion
+        val adjustedValue = normalizeCrlfEdit(text.text, value)
+        text = adjustedValue
         dirty = true
-        withContext(Dispatchers.IO) {
+        var applied = false
+        try {
+            // Acquisition order is the UI mutation order. Holding the lock across
+            // the dispatcher hop keeps rapid IME edits from reaching Rust out of order.
             mutex.withLock {
-                checkOpenLocked()
-                val current = nativeText
-                val replacement = value.text
-                var prefix = 0
-                val maxPrefix = minOf(current.length, replacement.length)
-                while (prefix < maxPrefix && current[prefix] == replacement[prefix]) prefix++
-                if (prefix > 0 && current.getOrNull(prefix - 1)?.isHighSurrogate() == true && replacement.getOrNull(prefix)?.isLowSurrogate() == true) prefix--
-                var suffix = 0
-                while (suffix < current.length - prefix && suffix < replacement.length - prefix && current[current.lastIndex - suffix] == replacement[replacement.lastIndex - suffix]) suffix++
-                if (suffix > 0 && current.getOrNull(current.length - suffix)?.isLowSurrogate() == true && replacement.getOrNull(replacement.length - suffix - 1)?.isHighSurrogate() == true) suffix--
-                val oldEnd = current.length - suffix
-                val newEnd = replacement.length - suffix
-                revision = NativeBridge.editorReplace(handle, prefix, oldEnd, replacement.substring(prefix, newEnd))
-                nativeText = replacement
-                refreshSyntaxLocked()
+                withContext(Dispatchers.IO) {
+                    checkOpenLocked()
+                    val current = nativeText
+                    val replacement = adjustedValue.text
+                    var prefix = 0
+                    val maxPrefix = minOf(current.length, replacement.length)
+                    while (prefix < maxPrefix && current[prefix] == replacement[prefix]) prefix++
+                    if (prefix > 0 && current.getOrNull(prefix - 1)?.isHighSurrogate() == true && replacement.getOrNull(prefix)?.isLowSurrogate() == true) prefix--
+                    var suffix = 0
+                    while (suffix < current.length - prefix && suffix < replacement.length - prefix && current[current.lastIndex - suffix] == replacement[replacement.lastIndex - suffix]) suffix++
+                    if (suffix > 0 && current.getOrNull(current.length - suffix)?.isLowSurrogate() == true && replacement.getOrNull(replacement.length - suffix - 1)?.isHighSurrogate() == true) suffix--
+                    val oldEnd = current.length - suffix
+                    val newEnd = replacement.length - suffix
+                    revision = NativeBridge.editorReplace(handle, prefix, oldEnd, replacement.substring(prefix, newEnd))
+                    nativeText = replacement
+                    applied = true
+                    refreshSyntaxLocked()
+                }
             }
+        } catch (failure: Throwable) {
+            if (!applied && editVersion == version) {
+                text = TextFieldValue(
+                    nativeText,
+                    TextRange(
+                        adjustedValue.selection.start.coerceIn(0, nativeText.length),
+                        adjustedValue.selection.end.coerceIn(0, nativeText.length),
+                    ),
+                )
+                dirty = wasDirty
+            }
+            throw failure
         }
     }
 
@@ -94,19 +116,23 @@ class EditorDocument(
                 nativeText = NativeBridge.editorText(handle)
                 text = TextFieldValue(nativeText, TextRange(text.selection.start.coerceIn(0, nativeText.length)))
                 revision = next
+                editVersion++
                 dirty = true
                 refreshSyntaxLocked()
             }
         }
     }
 
-    suspend fun save() = withContext(Dispatchers.IO) {
+    suspend fun save() {
         mutex.withLock {
-            checkOpenLocked()
-            revision = NativeBridge.editorSave(handle)
-            dirty = false
+            withContext(Dispatchers.IO) {
+                checkOpenLocked()
+                val savingVersion = editVersion
+                revision = NativeBridge.editorSave(handle)
+                afterSave?.invoke()
+                if (editVersion == savingVersion) dirty = false
+            }
         }
-        afterSave?.invoke()
     }
 
     suspend fun search(pattern: String, regex: Boolean, caseSensitive: Boolean): List<IntRange> = withContext(Dispatchers.IO) {
@@ -126,7 +152,7 @@ class EditorDocument(
     }
 
     private fun refreshSyntaxLocked() {
-        val lines = text.text.count { it == '\n' } + 1
+        val lines = nativeText.count { it == '\n' } + 1
         highlights = runCatching {
             Json.decodeFromString<List<HighlightSpan>>(NativeBridge.editorHighlight(handle, 0, lines))
         }.getOrElse {
@@ -149,6 +175,37 @@ class EditorDocument(
             }
         }
     }
+}
 
-    private data class TextDiff(val start: Int, val oldEnd: Int, val replacement: String)
+internal fun normalizeCrlfEdit(current: String, value: TextFieldValue): TextFieldValue {
+    val replacement = value.text
+    var prefix = 0
+    while (prefix < minOf(current.length, replacement.length) && current[prefix] == replacement[prefix]) prefix++
+    var suffix = 0
+    while (suffix < current.length - prefix && suffix < replacement.length - prefix && current[current.lastIndex - suffix] == replacement[replacement.lastIndex - suffix]) suffix++
+    var start = prefix
+    var end = current.length - suffix
+    val inserted = replacement.substring(prefix, replacement.length - suffix)
+    var adjusted = false
+    if (start == end) {
+        if (start > 0 && current[start - 1] == '\r' && current.getOrNull(start) == '\n') {
+            start--
+            end--
+            adjusted = true
+        }
+    } else {
+        if (end > 0 && current[end - 1] == '\r' && current.getOrNull(end) == '\n') {
+            end++
+            adjusted = true
+        }
+        if (start > 0 && current[start - 1] == '\r' && current.getOrNull(start) == '\n') {
+            start--
+            adjusted = true
+        }
+    }
+    if (!adjusted) return value
+    return TextFieldValue(
+        current.replaceRange(start, end, inserted),
+        TextRange(start + inserted.length),
+    )
 }

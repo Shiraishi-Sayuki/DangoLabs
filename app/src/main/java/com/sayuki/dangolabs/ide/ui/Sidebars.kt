@@ -41,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,10 +51,15 @@ import androidx.compose.ui.draganddrop.DragAndDropTarget
 import androidx.compose.ui.draganddrop.DragAndDropTransferData
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sayuki.dangolabs.ide.InstalledPackage
 import com.sayuki.dangolabs.ide.IdeViewModel
+import com.sayuki.dangolabs.ide.Sandbox
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -250,7 +256,11 @@ private fun RunSidebar(model: IdeViewModel) {
         item { Button(onClick = { if (commit.isNotBlank()) model.runGit(listOf("commit", "-am", commit)) }, enabled = commit.isNotBlank()) { Text("Commit tracked changes") } }
         item { Text("SDK compatibility", color = colors.foreground, fontWeight = FontWeight.Bold) }
         item {
-            val sdks = remember(model.workspace, model.buildOutput) { detectSdks() }
+            val context = LocalContext.current
+            val installedPackages = model.packages.installed.value
+            val sdks by produceState(initialValue = emptyList(), model.workspace, model.buildOutput, installedPackages) {
+                value = withContext(Dispatchers.IO) { detectSdks(context, installedPackages) }
+            }
             Column {
                 sdks.forEach { sdk ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -265,22 +275,28 @@ private fun RunSidebar(model: IdeViewModel) {
 }
 
 private data class SdkState(val name: String, val packageName: String, val installed: Boolean)
-private fun detectSdks(): List<SdkState> {
-    val candidates = listOf(
-        SdkState("Git", "git", commandExists("git")),
-        SdkState("JDK", "jdk", commandExists("java")),
-        SdkState("Kotlin", "kotlin", commandExists("kotlinc")),
-        SdkState("Rust", "rust", commandExists("cargo")),
-        SdkState("Node", "node", commandExists("node")),
-        SdkState("Python", "python", commandExists("python3") || commandExists("python")),
-        SdkState("Clang", "clang", commandExists("clang")),
-        SdkState("CMake", "cmake", commandExists("cmake")),
-        SdkState("Make", "make", commandExists("make")),
-        SdkState("Android SDK", "android-sdk", !System.getenv("ANDROID_HOME").isNullOrBlank()),
-    )
-    return candidates
-}
 
-private fun commandExists(command: String): Boolean = runCatching {
-    ProcessBuilder("/system/bin/sh", "-c", "command -v $command").start().waitFor() == 0
-}.getOrDefault(false)
+private fun detectSdks(context: android.content.Context, installedPackages: List<InstalledPackage>): List<SdkState> {
+    val prefix = Sandbox.prefix(context)
+    val bin = File(prefix, "bin")
+    fun executable(vararg names: String) = names.any { name -> File(bin, name).canExecute() || File("/system/bin", name).canExecute() }
+    fun managed(name: String) = installedPackages.any { it.name == name }
+    fun directory(relative: String) = File(prefix, relative).isDirectory
+    val androidHome = System.getenv("ANDROID_HOME")?.takeIf { File(it).isDirectory }
+    return listOf(
+        SdkState("Git", "git", managed("git") || executable("git")),
+        SdkState("JDK", "jdk", managed("jdk") || executable("java")),
+        SdkState("Kotlin", "kotlin", managed("kotlin") || executable("kotlinc")),
+        SdkState("Rust", "rust", managed("rust") || executable("cargo", "rustc")),
+        SdkState("Node", "node", managed("node") || executable("node")),
+        SdkState("Python", "python", managed("python") || executable("python3", "python")),
+        SdkState("Clang", "clang", managed("clang") || executable("clang")),
+        SdkState("Android NDK", "android-ndk", managed("android-ndk") || directory("opt/android-ndk") || directory("ndk")),
+        SdkState("CMake", "cmake", managed("cmake") || executable("cmake")),
+        SdkState("Make", "make", managed("make") || executable("make")),
+        SdkState("Android SDK", "android-sdk", managed("android-sdk") || androidHome != null || directory("opt/android-sdk")),
+        SdkState("Android platform-tools", "android-platform-tools", managed("android-platform-tools") || executable("adb")),
+        SdkState("Android build-tools", "android-build-tools", managed("android-build-tools") || executable("aapt2", "d8")),
+        SdkState("Android platforms", "android-platforms", managed("android-platforms") || directory("opt/android-sdk/platforms")),
+    )
+}

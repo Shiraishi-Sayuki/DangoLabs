@@ -10,6 +10,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -44,7 +45,7 @@ class LspClient(
     private val ids = AtomicInteger(1)
     private val writeLock = Mutex()
     private var process: Process? = null
-    private var version = 0
+    private val documentVersions = ConcurrentHashMap<String, Int>()
 
     suspend fun start() {
         val command = commandFor(language) ?: throw IllegalStateException("No language server is configured for $language")
@@ -80,7 +81,9 @@ class LspClient(
 
     suspend fun didOpen(document: EditorDocument) {
         check(process != null) { "Language server is not running" }
-        version = 1
+        if (languageFor(document.path) != language) return
+        val version = 1
+        documentVersions[document.path] = version
         notify("textDocument/didOpen", buildJsonObject {
             put("textDocument", buildJsonObject {
                 put("uri", File(document.path).toURI().toString())
@@ -92,8 +95,14 @@ class LspClient(
     }
 
     suspend fun didChange(document: EditorDocument) {
-        if (process == null) return
-        version++
+        if (process == null || languageFor(document.path) != language) return
+        val previous = documentVersions[document.path]
+        if (previous == null) {
+            didOpen(document)
+            return
+        }
+        val version = previous + 1
+        documentVersions[document.path] = version
         notify("textDocument/didChange", buildJsonObject {
             put("textDocument", buildJsonObject { put("uri", File(document.path).toURI().toString()); put("version", version) })
             put("contentChanges", buildJsonArray { add(buildJsonObject { put("text", document.text.text) }) })
@@ -121,7 +130,11 @@ class LspClient(
             put("method", method)
             put("params", params)
         })
-        return result.await()
+        return try {
+            withTimeout(15_000) { result.await() }
+        } finally {
+            pending.remove(id)
+        }
     }
 
     private suspend fun notify(method: String, params: JsonObject) {
@@ -232,7 +245,9 @@ class LspClient(
             runCatching { notify("exit", buildJsonObject {}) }
         }
         process?.destroy()
+        if (process?.waitFor(500, java.util.concurrent.TimeUnit.MILLISECONDS) == false) process?.destroyForcibly()
         process = null
+        documentVersions.clear()
         scope.cancel()
     }
 
@@ -249,8 +264,6 @@ class LspClient(
         val paths = listOf(
             File(Sandbox.prefix(application), "bin").absolutePath,
             "/system/bin",
-            "/usr/local/bin",
-            "/usr/bin",
         )
         return paths.asSequence().map { File(it, name) }.firstOrNull { it.canExecute() }?.absolutePath
             ?: System.getenv("PATH").orEmpty().split(':').asSequence().map { File(it, name) }.firstOrNull { it.canExecute() }?.absolutePath

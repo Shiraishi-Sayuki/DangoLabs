@@ -1,5 +1,6 @@
 package com.sayuki.dangolabs.ide
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
@@ -9,6 +10,7 @@ object TerminalBridge {
     @JvmStatic external fun terminalWrite(handle: Long, bytes: ByteArray)
     @JvmStatic external fun terminalResize(handle: Long, columns: Int, rows: Int)
     @JvmStatic external fun terminalSnapshot(handle: Long, scrollOffset: Int): String
+    @JvmStatic external fun terminalRevision(handle: Long): Long
     @JvmStatic external fun terminalExitStatus(handle: Long): String
     @JvmStatic external fun terminalExportState(handle: Long): String
     @JvmStatic external fun terminalClose(handle: Long)
@@ -23,6 +25,7 @@ object PackageBridge {
     @JvmStatic external fun packageInstall(handle: Long, name: String, constraint: String?): String
     @JvmStatic external fun packageRemove(handle: Long, name: String)
     @JvmStatic external fun packageUpgrade(handle: Long): String
+    @JvmStatic external fun packageProgress(handle: Long): String
     @JvmStatic external fun packageClose(handle: Long)
 }
 
@@ -81,6 +84,15 @@ data class PackageInfo(
     val size: Long,
     val repository: String,
 )
+@Serializable
+data class PackageProgress(
+    val type: String,
+    val repository: String? = null,
+    @SerialName("package") val packageName: String? = null,
+    val downloaded: Long? = null,
+    val total: Long? = null,
+)
+
 @Serializable
 data class InstalledPackage(
     val name: String,

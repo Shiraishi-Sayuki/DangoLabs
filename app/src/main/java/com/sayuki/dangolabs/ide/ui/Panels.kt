@@ -56,7 +56,21 @@ fun PackagesSidebar(model: IdeViewModel) {
     }
     controller.message.value?.let { Text(it, color = colors.error, modifier = Modifier.padding(8.dp), fontSize = 12.sp) }
     if (controller.busy.value) {
-        Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.padding(8.dp)); Text("Verifying repository and applying operation…", fontSize = 12.sp) }
+        val event = controller.progress.value
+        val label = when (event?.type) {
+            "refresh" -> "Refreshing ${event.repository.orEmpty()}"
+            "resolving" -> "Resolving ${event.packageName.orEmpty()}"
+            "downloading" -> {
+                val downloaded = event.downloaded ?: 0L
+                val total = event.total ?: 0L
+                val percent = if (total > 0) " (${downloaded * 100 / total}%)" else ""
+                "Downloading ${event.packageName.orEmpty()}: $downloaded / $total bytes$percent"
+            }
+            "installing" -> "Installing ${event.packageName.orEmpty()}"
+            "complete" -> "Installed ${event.packageName.orEmpty()}"
+            else -> "Verifying repository and applying operation…"
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) { CircularProgressIndicator(Modifier.padding(8.dp)); Text(label, fontSize = 12.sp) }
     }
     if (selectedTab == "available") {
         LazyColumn {
@@ -145,6 +159,12 @@ fun SettingsSidebar(model: IdeViewModel) {
         Row {
             listOf("bottom", "right").forEach { position ->
                 Text(position, color = if (model.settings.panelPosition == position) colors.accent else colors.muted, modifier = Modifier.clickable { model.updateSettings(model.settings.copy(panelPosition = position)) }.padding(12.dp))
+            }
+        }
+        Text("Sidebar position", color = colors.foreground)
+        Row {
+            listOf("left", "right").forEach { position ->
+                Text(position, color = if (model.settings.sidebarPosition == position) colors.accent else colors.muted, modifier = Modifier.clickable { model.updateSettings(model.settings.copy(sidebarPosition = position)) }.padding(12.dp))
             }
         }
         Text("Raw settings.json", color = colors.foreground)

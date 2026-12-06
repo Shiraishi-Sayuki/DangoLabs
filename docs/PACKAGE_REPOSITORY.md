@@ -47,8 +47,8 @@ Native executables must target the device ABI and Android bionic at API 26 or la
 
 State is in `$PREFIX/.dango/installed.json`; concurrent operations use `$PREFIX/.dango/lock`. Downloads and transaction work are under the configured cache and `$PREFIX/.dango/transactions`.
 
-Install resolves the complete dependency graph with constraint propagation and backtracking. It stages all files, rejects unmanaged/conflicting files, backs up replaced and removed files, commits on one filesystem, then atomically replaces installed metadata. Failures restore backups and remove newly committed files. Removal uses the same backup/rollback rule and rejects packages required by an installed dependent.
+Install resolves the dependency graph with constraint propagation and backtracking, then revalidates the final installed-plus-selected graph under the prefix lock. Missing/incompatible dependencies and selected downgrades are rejected; upgrade roots are constrained to their installed version or newer. It stages all files, rejects unmanaged/conflicting files, backs up replaced and removed files, commits on one filesystem, then atomically replaces installed metadata. Failures restore backups and remove newly committed files. Removal uses the same backup/rollback rule and rejects packages required by an installed dependent.
 
-HTTP resume sends `Range: bytes=N-` for an existing partial download. The client appends only to a `206 Partial Content` response; a `200` response restarts the partial file. Signature or checksum failure never installs package files.
+HTTP resume sends `Range: bytes=N-` for an existing partial download. The client appends only to a `206 Partial Content` response; a `200` response restarts the partial file. A complete `.part` file is verified and promoted without a `bytes=size-` request; a corrupt complete part is discarded and restarted. Signature or checksum failure never installs package files.
 
 Generate and test the working example with `./packages/example-repo/build.sh`; see `packages/example-repo/README.md` for CLI configuration.

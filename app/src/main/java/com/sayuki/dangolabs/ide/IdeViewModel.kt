@@ -36,14 +36,22 @@ data class IdeSettings(
     val showMinimap: Boolean = true,
     val reduceMotion: Boolean = false,
     val panelPosition: String = "bottom",
+    val sidebarPosition: String = "left",
     val keybindings: Map<String, String> = emptyMap(),
     val importedColors: Map<String, String> = emptyMap(),
     val importedSyntax: Map<String, String> = emptyMap(),
 )
 
 @Serializable
+private data class SavedDocument(
+    val path: String,
+    val draft: String? = null,
+)
+
+@Serializable
 private data class SavedSession(
     val paths: List<String> = emptyList(),
+    val documents: List<SavedDocument> = emptyList(),
     val active: String? = null,
     val workspace: String? = null,
     val safUri: String? = null,
@@ -85,8 +93,11 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     val terminals = TerminalController(application)
     val packages = PackageController(application)
     private var restoredActivePath: String? = null
+    private val restoringPaths = mutableSetOf<String>()
+    private val restoringDrafts = mutableMapOf<String, String>()
     private var safTree: Uri? = null
     private var safCache: File? = null
+    private var searchGeneration = 0L
 
     val activeDocument: EditorDocument? get() = documents.firstOrNull { it.id == activeDocumentId } ?: documents.firstOrNull()
     val splitDocument: EditorDocument? get() = documents.firstOrNull { it.id == splitDocumentId }
@@ -97,27 +108,48 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openFile(file: File, split: Boolean = false, line: Int? = null, column: Int = 1) {
         if (!file.isFile) return
+        val restoring = restoringPaths.remove(file.absolutePath)
         documents.firstOrNull { it.path == file.absolutePath }?.let {
-            if (split && it.path != restoredActivePath) splitDocumentId = it.id else activeDocumentId = it.id
-            if (line != null) goToLine(line, column)
+            selectOpenedDocument(it, split, restoring)
+            if (line != null) goToLine(it, line, column)
             return
         }
         viewModelScope.launch {
             runCatching {
                 val text = withContext(Dispatchers.IO) { file.readText() }
                 val afterSave = safWriteBack(file)
-                EditorDocument(path = file.absolutePath, initialText = text, afterSave = afterSave).also { it.open() }
+                val draft = restoringDrafts.remove(file.absolutePath)
+                EditorDocument(path = file.absolutePath, initialText = text, afterSave = afterSave).also { document ->
+                    document.open()
+                    if (draft != null && draft != text) document.update(TextFieldValue(draft))
+                }
             }.onSuccess { document ->
                 documents += document
-                if (split && document.path != restoredActivePath) splitDocumentId = document.id else activeDocumentId = document.id
-                if (line != null) goToLine(line, column)
+                selectOpenedDocument(document, split, restoring)
+                if (line != null) goToLine(document, line, column)
                 status = "Opened ${document.name}"
             }.onFailure(::report)
         }
     }
 
+    private fun selectOpenedDocument(document: EditorDocument, split: Boolean, restoring: Boolean) {
+        if (restoring) {
+            if (split) splitDocumentId = document.id
+            if (document.path == restoredActivePath || (activeDocumentId == null && !split)) activeDocumentId = document.id
+        } else if (split) {
+            splitDocumentId = document.id
+        } else {
+            activeDocumentId = document.id
+        }
+    }
+
     fun openSaf(tree: Uri) {
-        context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        try {
+            context.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        } catch (failure: Throwable) {
+            report(failure)
+            return
+        }
         val root = DocumentFile.fromTreeUri(context, tree) ?: run {
             report(IllegalArgumentException("Cannot open the selected document tree"))
             return
@@ -127,9 +159,16 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         safCache = cache
         workspace = cache
         workspaceVersion++
-        status = "Opened ${root.name ?: "external folder"}"
+        status = "Importing ${root.name ?: "external folder"}"
         viewModelScope.launch(Dispatchers.IO) {
-            copySafVisible(root, cache)
+            runCatching { copySafVisible(root, cache) }
+                .onSuccess {
+                    withContext(Dispatchers.Main) {
+                        workspaceVersion++
+                        status = "Opened ${root.name ?: "external folder"}"
+                    }
+                }
+                .onFailure(::report)
         }
     }
 
@@ -203,7 +242,14 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 val file = File(parent, name)
                 if (!file.createNewFile()) throw IOException("File already exists: $name")
-                if (safTree != null) safDocument(file, create = true) ?: throw IOException("Cannot create $name in the external folder")
+                if (safTree != null) {
+                    try {
+                        safDocument(file, create = true) ?: throw IOException("Cannot create $name in the external folder")
+                    } catch (failure: Throwable) {
+                        file.delete()
+                        throw failure
+                    }
+                }
                 file
             }.onSuccess { withContext(Dispatchers.Main) { workspaceVersion++; openFile(it) } }.onFailure(::report)
         }
@@ -214,24 +260,44 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
             runCatching {
                 require(name.isNotBlank() && !name.contains('/') && !name.contains('\\')) { "Invalid folder name" }
                 val folder = File(parent, name)
-                if (!folder.mkdirs() && !folder.isDirectory) throw IOException("Cannot create $name")
-                if (safTree != null) safDocument(folder, create = true) ?: throw IOException("Cannot create $name in the external folder")
+                if (folder.exists() || !folder.mkdir()) throw IOException("Cannot create $name")
+                if (safTree != null) {
+                    try {
+                        safDocument(folder, create = true) ?: throw IOException("Cannot create $name in the external folder")
+                    } catch (failure: Throwable) {
+                        folder.delete()
+                        throw failure
+                    }
+                }
                 withContext(Dispatchers.Main) { workspaceVersion++ }
             }.onFailure(::report)
         }
     }
 
     fun rename(file: File, name: String) {
+        if (documents.any { it.dirty && isWithin(it.path, file) }) {
+            error = "Save open files before renaming ${file.name}"
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 require(name.isNotBlank() && !name.contains('/') && !name.contains('\\')) { "Invalid name" }
                 val destination = File(file.parentFile, name)
-                if (safTree != null && safDocument(file)?.renameTo(name) != true) throw IOException("Cannot rename ${file.name} in the external folder")
-                if (!file.renameTo(destination)) throw IOException("Cannot rename ${file.name}")
+                require(!destination.exists()) { "Destination already exists: $name" }
+                val external = if (safTree != null) safDocument(file) else null
+                if (safTree != null && external?.renameTo(name) != true) throw IOException("Cannot rename ${file.name} in the external folder")
+                if (!file.renameTo(destination)) {
+                    external?.renameTo(file.name)
+                    throw IOException("Cannot rename ${file.name}")
+                }
                 destination
             }.onSuccess { destination ->
                 withContext(Dispatchers.Main) {
-                    documents.filter { it.path == file.absolutePath }.forEach { old -> closeDocument(old); openFile(destination) }
+                    documents.filter { isWithin(it.path, file) }.toList().forEach { old ->
+                        val relative = old.path.removePrefix(file.absolutePath).trimStart(File.separatorChar)
+                        closeDocument(old)
+                        openFile(File(destination, relative))
+                    }
                     workspaceVersion++
                 }
             }.onFailure(::report)
@@ -239,31 +305,63 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun delete(file: File) {
+        if (documents.any { it.dirty && isWithin(it.path, file) }) {
+            error = "Save or close open files before deleting ${file.name}"
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 if (safTree != null && safDocument(file)?.delete() != true) throw IOException("Cannot delete ${file.name} in the external folder")
                 if (!file.deleteRecursively()) throw IOException("Cannot delete ${file.name}")
             }
-                .onSuccess { withContext(Dispatchers.Main) { documents.filter { it.path.startsWith(file.absolutePath) }.toList().forEach(::closeDocument); workspaceVersion++ } }
+                .onSuccess { withContext(Dispatchers.Main) { documents.filter { isWithin(it.path, file) }.toList().forEach(::closeDocument); workspaceVersion++ } }
                 .onFailure(::report)
         }
     }
 
     fun move(file: File, destinationDirectory: File) {
+        if (documents.any { it.dirty && isWithin(it.path, file) }) {
+            error = "Save open files before moving ${file.name}"
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 require(destinationDirectory.isDirectory) { "Destination is not a folder" }
                 val destination = File(destinationDirectory, file.name)
                 require(destination.absolutePath != file.absolutePath) { "File is already in this folder" }
+                require(!destination.exists()) { "Destination already exists: ${file.name}" }
+                require(!isWithin(destinationDirectory.absolutePath, file)) { "Cannot move a folder into itself" }
                 val safSource = safDocument(file)
                 val safDestination = safDocument(destinationDirectory)
-                if (!file.renameTo(destination)) throw IOException("Cannot move ${file.name}")
                 if (safSource != null && safDestination != null) {
-                    copySafDocument(safSource, safDestination)
-                    if (!safSource.delete()) throw IOException("Cannot remove the original external document")
+                    try {
+                        copySafDocument(safSource, safDestination)
+                    } catch (failure: Throwable) {
+                        safDocument(destination)?.delete()
+                        throw failure
+                    }
+                }
+                if (!file.renameTo(destination)) {
+                    if (safSource != null) safDocument(destination)?.delete()
+                    throw IOException("Cannot move ${file.name}")
+                }
+                if (safSource != null && !safSource.delete()) {
+                    val restored = destination.renameTo(file)
+                    safDocument(destination)?.delete()
+                    if (!restored) throw IOException("External move failed and the local file could not be restored: ${file.name}")
+                    throw IOException("Cannot remove the original external document")
                 }
                 destination
-            }.onSuccess { destination -> withContext(Dispatchers.Main) { documents.filter { it.path == file.absolutePath }.forEach { closeDocument(it); openFile(destination) }; workspaceVersion++ } }
+            }.onSuccess { destination ->
+                withContext(Dispatchers.Main) {
+                    documents.filter { isWithin(it.path, file) }.toList().forEach { old ->
+                        val relative = old.path.removePrefix(file.absolutePath).trimStart(File.separatorChar)
+                        closeDocument(old)
+                        openFile(File(destination, relative))
+                    }
+                    workspaceVersion++
+                }
+            }
                 .onFailure(::report)
         }
     }
@@ -306,7 +404,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateWithCursors(document: EditorDocument, value: TextFieldValue, cursors: List<Int>, onUpdated: (List<Int>) -> Unit) {
         if (cursors.isEmpty()) {
-            viewModelScope.launch { runCatching { document.update(value) }.onFailure(::report) }
+            viewModelScope.launch { runCatching { document.update(value); lsp?.didChange(document) }.onFailure(::report) }
             return
         }
         viewModelScope.launch {
@@ -324,8 +422,10 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
                     lsp?.didChange(document)
                     emptyList()
                 } else {
-                    val adjusted = cursors.distinct().filter { it >= 0 && it <= old.length && it != prefix }
-                        .map { position -> if (position > prefix) position + inserted.length else position }
+                    val adjusted = cursors.distinct().filter { position ->
+                        position >= 0 && position <= old.length && position != prefix && position !in (prefix + 1)..oldEnd &&
+                            !(position > 0 && position < old.length && old[position - 1].isHighSurrogate() && old[position].isLowSurrogate())
+                    }.map { position -> if (position > prefix) position + inserted.length else position }
                     var combined = new
                     adjusted.sortedDescending().forEach { position -> combined = combined.replaceRange(position, position, inserted) }
                     document.update(value.copy(text = combined))
@@ -337,36 +437,65 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun goToLine(line: Int, column: Int = 1) {
-        val document = activeDocument ?: return
+        goToLine(activeDocument ?: return, line, column)
+    }
+
+    fun goToLine(document: EditorDocument, line: Int, column: Int = 1) {
         val lines = document.text.text.lines()
         if (line !in 1..lines.size) { error = "Line $line is outside the document"; return }
-        val offset = lines.take(line - 1).sumOf { it.length + 1 } + (column - 1).coerceIn(0, lines[line - 1].length)
+        val offset = lines.take(line - 1).sumOf { it.length + 1 } + (column - 1).coerceIn(0, lines[line - 1].removeSuffix("\r").length)
         document.setSelection(TextRange(offset))
     }
 
     fun globalSearch(query: String, regex: Boolean = false, caseSensitive: Boolean = false) {
-        if (query.isEmpty()) { searchResults = emptyList(); return }
+        val generation = ++searchGeneration
+        if (query.isEmpty()) { searchResults = emptyList(); searching = false; return }
         searching = true
+        val root = workspace
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val expression = if (regex) query else Regex.escape(query)
                 val matcher = Regex(expression, setOfNotNull(RegexOption.MULTILINE, if (!caseSensitive) RegexOption.IGNORE_CASE else null))
                 val results = mutableListOf<SearchResult>()
-                workspace.walkTopDown().filter { it.isFile && it.length() <= 2_000_000 && !it.path.contains("/.git/") && !it.path.contains("/build/") }.forEach { file ->
-                    runCatching { file.readText() }.getOrNull()?.let { text ->
-                        matcher.findAll(text).forEach { match ->
-                            if (results.size >= 1_000) return@forEach
-                            val before = text.substring(0, match.range.first)
-                            val line = before.count { it == '\n' } + 1
-                            val lineStart = before.lastIndexOf('\n') + 1
-                            val preview = text.lineSequence().elementAt(line - 1).trim()
-                            results += SearchResult(file, line, match.range.first - lineStart + 1, preview, match.range.first)
+                val files = root.walkTopDown().filter { it.isFile && it.length() <= 2_000_000 && !it.path.contains("/.git/") && !it.path.contains("/build/") }
+                search@ for (file in files) {
+                    val text = runCatching { file.readText() }.getOrNull() ?: continue
+                    if ('\u0000' in text) continue
+                    var line = 1
+                    var lineStart = 0
+                    var scanned = 0
+                    for (match in matcher.findAll(text)) {
+                        if (results.size >= 1_000) break@search
+                        while (scanned < match.range.first) {
+                            if (text[scanned] == '\n') {
+                                line++
+                                lineStart = scanned + 1
+                            }
+                            scanned++
                         }
+                        var lineEnd = text.indexOf('\n', match.range.first)
+                        if (lineEnd < 0) lineEnd = text.length
+                        val preview = text.substring(lineStart, lineEnd).trim()
+                        results += SearchResult(file, line, match.range.first - lineStart + 1, preview, match.range.first)
                     }
                 }
                 results as List<SearchResult>
-            }.onSuccess { withContext(Dispatchers.Main) { searchResults = it; searching = false; activeView = "search" } }
-                .onFailure { withContext(Dispatchers.Main) { searching = false; report(it) } }
+            }.onSuccess { results ->
+                withContext(Dispatchers.Main) {
+                    if (generation == searchGeneration) {
+                        searchResults = results
+                        searching = false
+                        activeView = "search"
+                    }
+                }
+            }.onFailure { failure ->
+                withContext(Dispatchers.Main) {
+                    if (generation == searchGeneration) {
+                        searching = false
+                        report(failure)
+                    }
+                }
+            }
         }
     }
 
@@ -450,6 +579,7 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSettings(value: IdeSettings) {
+        runCatching { validateSettings(value) }.onFailure { report(it); return }
         settings = value
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { atomicWrite(File(context.filesDir, "settings.json"), json.encodeToString(IdeSettings.serializer(), value)) }.onFailure(::report)
@@ -476,7 +606,9 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadSettings(): IdeSettings {
         val file = File(context.filesDir, "settings.json")
-        return runCatching { if (file.exists()) Json.decodeFromString<IdeSettings>(file.readText()) else IdeSettings() }.getOrDefault(IdeSettings())
+        return runCatching {
+            if (file.exists()) Json.decodeFromString<IdeSettings>(file.readText()).also(::validateSettings) else IdeSettings()
+        }.getOrDefault(IdeSettings())
     }
 
     fun restartLsp() {
@@ -517,14 +649,14 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun persistSession() {
-        val paths = documents.map { it.path }
+        val savedDocuments = documents.map { SavedDocument(it.path, if (it.dirty) it.text.text else null) }
         val activePath = activeDocument?.path
         val splitPath = splitDocument?.path
         val workspacePath = workspace.absolutePath
         val terminalSplit = terminals.splitId.value?.let { id -> terminals.sessions.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
-                val session = SavedSession(paths = paths, active = activePath, workspace = workspacePath, safUri = safTree?.toString(), split = splitPath, terminals = terminals.exportStates(), terminalSplit = terminalSplit)
+                val session = SavedSession(documents = savedDocuments, active = activePath, workspace = workspacePath, safUri = safTree?.toString(), split = splitPath, terminals = terminals.exportStates(), terminalSplit = terminalSplit)
                 atomicWrite(File(context.filesDir, "session.json"), json.encodeToString(SavedSession.serializer(), session))
             }.onFailure(::report)
         }
@@ -534,13 +666,30 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val file = File(context.filesDir, "session.json")
             val session = runCatching { json.decodeFromString<SavedSession>(file.readText()) }.getOrNull() ?: return@launch
+            val tree = session.safUri?.let(Uri::parse)
+            var externalCache: File? = null
+            if (tree != null) {
+                val root = DocumentFile.fromTreeUri(context, tree)
+                if (root != null) {
+                    val cache = File(context.cacheDir, "saf/${tree.toString().hashCode().toUInt().toString(16)}").apply { mkdirs() }
+                    runCatching { copySafVisible(root, cache) }.onSuccess { externalCache = cache }.onFailure(::report)
+                }
+            }
             withContext(Dispatchers.Main) {
                 restoredActivePath = session.active
-                session.workspace?.let { path -> File(path).takeIf { it.isDirectory }?.let { workspace = it } }
-                safTree = session.safUri?.let(Uri::parse)
-                safCache = if (safTree != null) workspace else null
-                session.paths.forEach { path -> File(path).takeIf { it.isFile }?.let { openFile(it, split = path == session.split, line = null) } }
-                session.active?.let { path -> documents.firstOrNull { it.path == path }?.let { activeDocumentId = it.id } }
+                if (externalCache != null) {
+                    workspace = externalCache!!
+                    safTree = tree
+                    safCache = externalCache
+                } else {
+                    session.workspace?.let { path -> File(path).takeIf { it.isDirectory }?.let { workspace = it } }
+                    safTree = null
+                    safCache = null
+                }
+                val savedDocuments = session.documents.ifEmpty { session.paths.map { SavedDocument(it) } }
+                restoringDrafts += savedDocuments.mapNotNull { document -> document.draft?.let { document.path to it } }
+                restoringPaths += savedDocuments.map { it.path }
+                savedDocuments.forEach { document -> File(document.path).takeIf { it.isFile }?.let { openFile(it, split = document.path == session.split, line = null) } }
                 session.terminals.forEachIndexed { index, state -> terminals.restore(state, split = index == session.terminalSplit) }
             }
         }
@@ -567,6 +716,20 @@ class IdeViewModel(application: Application) : AndroidViewModel(application) {
         packages.close()
     }
 }
+
+private fun validateSettings(settings: IdeSettings) {
+    require(settings.fontSize.isFinite() && settings.fontSize in 8f..48f) { "Font size must be between 8 and 48 sp" }
+    require(settings.density.isFinite() && settings.density in 0.6f..2f) { "UI density must be between 0.6 and 2.0" }
+    require(settings.panelPosition in setOf("bottom", "right")) { "Panel position must be bottom or right" }
+    require(settings.sidebarPosition in setOf("left", "right")) { "Sidebar position must be left or right" }
+    require(settings.theme.isNotBlank()) { "Theme name cannot be blank" }
+    settings.accent?.let(::parseColor)
+    settings.importedColors.values.forEach(::parseColor)
+    settings.importedSyntax.values.forEach(::parseColor)
+}
+
+private fun isWithin(path: String, parent: File): Boolean =
+    path == parent.absolutePath || path.startsWith(parent.absolutePath + File.separator)
 
 private fun importTokenColors(theme: kotlinx.serialization.json.JsonObject): Map<String, String> {
     val result = mutableMapOf<String, String>()
@@ -599,17 +762,6 @@ private fun importTokenColors(theme: kotlinx.serialization.json.JsonObject): Map
         }
     }
     return result
-}
-
-private fun languageFor(path: String): String? = when (File(path).extension.lowercase()) {
-    "rs" -> "rust"
-    "kt", "kts" -> "kotlin"
-    "c", "h" -> "c"
-    "cc", "cpp", "cxx", "hpp" -> "cpp"
-    "py", "pyi" -> "python"
-    "ts", "tsx" -> "typescript"
-    "js", "jsx", "mjs", "cjs" -> "javascript"
-    else -> null
 }
 
 private fun parseProblems(output: String): List<Problem> {

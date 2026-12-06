@@ -94,10 +94,14 @@ fun DangoApp(model: IdeViewModel) {
     }
     val paletteBlur by animateDpAsState(if (commandPalette) 6.dp else 0.dp, motionSpec(), label = "palette-blur")
     BoxWithConstraints(Modifier.fillMaxSize().background(colors.background).statusBarsPadding().onPreviewKeyEvent { event ->
-        if (event.type == KeyEventType.KeyDown && matchesShortcut(event, model.settings.keybindings["commandPalette"] ?: "ctrl+shift+p")) {
-            commandPalette = true
-            true
-        } else false
+        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+        when {
+            matchesShortcut(event, model.settings.keybindings["commandPalette"] ?: "ctrl+shift+p") -> { commandPalette = true; true }
+            matchesShortcut(event, model.settings.keybindings["toggleSidebar"] ?: "ctrl+b") -> { model.sidebarVisible = !model.sidebarVisible; true }
+            matchesShortcut(event, model.settings.keybindings["togglePanel"] ?: "ctrl+j") -> { model.panelVisible = !model.panelVisible; true }
+            matchesShortcut(event, model.settings.keybindings["globalSearch"] ?: "ctrl+shift+f") -> { model.activeView = "search"; model.sidebarVisible = true; true }
+            else -> false
+        }
     }) {
         val compact = maxWidth < 700.dp
         val sidebarWidth by animateDpAsState(if (model.sidebarVisible) if (compact) (maxWidth * 0.82f).coerceAtMost(320.dp) else 270.dp else 0.dp, motionSpec(), label = "sidebar")
@@ -112,33 +116,43 @@ fun DangoApp(model: IdeViewModel) {
             }
             Box(Modifier.fillMaxSize()) {
                 Row(Modifier.fillMaxSize()) {
-                ActivityBar(model)
-                if (!compact) {
-                    Column(Modifier.width(sidebarWidth).fillMaxHeight()) { if (model.sidebarVisible) Sidebar(model) }
-                }
-                Column(Modifier.weight(1f).fillMaxHeight()) {
-                    if (model.settings.panelPosition == "right") {
-                        Row(Modifier.weight(1f)) {
+                    if (model.settings.sidebarPosition != "right") {
+                        ActivityBar(model)
+                        if (!compact) Column(Modifier.width(sidebarWidth).fillMaxHeight()) { if (model.sidebarVisible) Sidebar(model) }
+                    }
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        if (model.settings.panelPosition == "right") {
+                            Row(Modifier.weight(1f)) {
+                                EditorContent(model, Modifier.weight(1f))
+                                AnimatedVisibility(model.panelVisible, enter = slideInHorizontally(animationSpec = motionSpec()) { it }, exit = slideOutHorizontally(animationSpec = motionSpec()) { it }) {
+                                    Box(Modifier.width(360.dp).fillMaxHeight()) { BottomPanel(model) }
+                                }
+                            }
+                        } else {
                             EditorContent(model, Modifier.weight(1f))
-                            AnimatedVisibility(model.panelVisible, enter = slideInHorizontally(animationSpec = motionSpec()) { it }, exit = slideOutHorizontally(animationSpec = motionSpec()) { it }) {
-                                Box(Modifier.width(360.dp).fillMaxHeight()) { BottomPanel(model) }
+                            AnimatedVisibility(model.panelVisible, enter = slideInVertically(animationSpec = motionSpec()) { it }, exit = slideOutVertically(animationSpec = motionSpec()) { it }) {
+                                Box(Modifier.fillMaxWidth().height(280.dp)) { BottomPanel(model) }
                             }
                         }
-                    } else {
-                        EditorContent(model, Modifier.weight(1f))
-                        AnimatedVisibility(model.panelVisible, enter = slideInVertically(animationSpec = motionSpec()) { it }, exit = slideOutVertically(animationSpec = motionSpec()) { it }) {
-                            Box(Modifier.fillMaxWidth().height(280.dp)) { BottomPanel(model) }
-                        }
+                        StatusBar(model)
                     }
-                    StatusBar(model)
-                }
-                }
-            }
-            if (compact && model.sidebarVisible) {
-                Box(Modifier.width(sidebarWidth).fillMaxHeight().padding(start = 48.dp).graphicsLayer { shadowElevation = 16f }) {
-                    Sidebar(model)
+                    if (model.settings.sidebarPosition == "right") {
+                        if (!compact) Column(Modifier.width(sidebarWidth).fillMaxHeight()) { if (model.sidebarVisible) Sidebar(model) }
+                        ActivityBar(model)
+                    }
                 }
             }
+        }
+        if (compact && model.sidebarVisible) {
+            val right = model.settings.sidebarPosition == "right"
+            Box(
+                Modifier.align(if (right) Alignment.TopEnd else Alignment.TopStart)
+                    .width(sidebarWidth)
+                    .fillMaxHeight()
+                    .padding(top = 42.dp, start = if (right) 0.dp else 48.dp, end = if (right) 48.dp else 0.dp)
+                    .graphicsLayer { shadowElevation = 16f }
+                    .blur(paletteBlur),
+            ) { Sidebar(model) }
         }
         if (commandPalette) CommandPalette(model) { commandPalette = false }
     }
@@ -158,8 +172,11 @@ fun DangoApp(model: IdeViewModel) {
         )
     }
     if (showOnboarding) {
+        var entered by remember { mutableStateOf(false) }
+        val scale by animateFloatAsState(if (entered) 1f else 0.88f, motionSpec(), label = "onboarding-scale")
+        LaunchedEffect(Unit) { entered = true }
         Dialog(onDismissRequest = {}) {
-            Column(Modifier.fillMaxWidth().background(colors.sidebar).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.fillMaxWidth().background(colors.sidebar).graphicsLayer { scaleX = scale; scaleY = scale; alpha = scale }.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Image(painterResource(R.drawable.ic_launcher_foreground), "DangoLabs logo", Modifier.size(120.dp))
                 Text("Code on Android. Keep your tools close.", color = colors.foreground, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Text("A native editor, verified packages and a real PTY in a private workspace.", color = colors.muted, modifier = Modifier.padding(vertical = 12.dp))

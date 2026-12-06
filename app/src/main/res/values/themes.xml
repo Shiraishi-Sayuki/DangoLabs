@@ -1,5 +1,11 @@
 <resources>
-    <style name="Theme.DangoLabs" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.DangoLabs" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="windowSplashScreenAnimationDuration">250</item>
+        <item name="postSplashScreenTheme">@style/Theme.DangoLabs.App</item>
+    </style>
+    <style name="Theme.DangoLabs.App" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/splash_background</item>
         <item name="android:statusBarColor">@color/splash_background</item>
         <item name="android:navigationBarColor">@color/splash_background</item>

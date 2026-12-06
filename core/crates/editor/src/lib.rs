@@ -1,13 +1,15 @@
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
-use tree_sitter::{Language, Node, Parser, Tree};
+use tree_sitter::{InputEdit, Language, Node, Parser, Point, Tree};
 
 const HISTORY_LIMIT: usize = 1_000;
+static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum EditorError {
@@ -25,6 +27,8 @@ pub enum EditorError {
     InvalidRegex(#[from] regex::Error),
     #[error("Tree-sitter rejected the {0} grammar")]
     Grammar(&'static str),
+    #[error("Tree-sitter failed to parse {0}")]
+    Parse(&'static str),
     #[error("Cannot save a document without a path")]
     MissingPath,
 }
@@ -149,9 +153,10 @@ pub struct Editor {
     rope: Rope,
     language: Option<LanguageId>,
     tree: Option<Tree>,
+    parse_attempted_revision: Option<u64>,
     revision: u64,
-    undo: Vec<EditRecord>,
-    redo: Vec<EditRecord>,
+    undo: VecDeque<EditRecord>,
+    redo: VecDeque<EditRecord>,
 }
 
 impl Editor {
@@ -173,9 +178,10 @@ impl Editor {
             rope: Rope::from_str(&text),
             language,
             tree: None,
+            parse_attempted_revision: None,
             revision: 0,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
         })
     }
 
@@ -218,12 +224,35 @@ impl Editor {
         self.rope.char_to_utf16_cu(offset)
     }
 
+    fn point_at_char(&self, offset: usize) -> Point {
+        let row = self.rope.char_to_line(offset);
+        Point {
+            row,
+            column: self.rope.char_to_byte(offset) - self.rope.line_to_byte(row),
+        }
+    }
+
     fn replace_chars(&mut self, start: usize, end: usize, text: &str) {
+        let start_byte = self.rope.char_to_byte(start);
+        let old_end_byte = self.rope.char_to_byte(end);
+        let start_position = self.point_at_char(start);
+        let old_end_position = self.point_at_char(end);
         self.rope.remove(start..end);
         if !text.is_empty() {
             self.rope.insert(start, text);
         }
-        self.tree = None;
+        let new_end = start + text.chars().count();
+        let new_end_position = self.point_at_char(new_end);
+        if let Some(tree) = self.tree.as_mut() {
+            tree.edit(&InputEdit {
+                start_byte,
+                old_end_byte,
+                new_end_byte: start_byte + text.len(),
+                start_position,
+                old_end_position,
+                new_end_position,
+            });
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -239,8 +268,27 @@ impl Editor {
                 end: end_utf16,
             });
         }
-        let start = self.utf16_to_char(start_utf16)?;
-        let end = self.utf16_to_char(end_utf16)?;
+        let mut start = self.utf16_to_char(start_utf16)?;
+        let mut end = self.utf16_to_char(end_utf16)?;
+        if start == end {
+            if start > 0
+                && self.rope.get_char(start - 1) == Some('\r')
+                && self.rope.get_char(start) == Some('\n')
+            {
+                start -= 1;
+                end -= 1;
+            }
+        } else {
+            if self.rope.get_char(end - 1) == Some('\r') && self.rope.get_char(end) == Some('\n') {
+                end += 1;
+            }
+            if start > 0
+                && self.rope.get_char(start - 1) == Some('\r')
+                && self.rope.get_char(start) == Some('\n')
+            {
+                start -= 1;
+            }
+        }
         let old_text: String = self.rope.slice(start..end).into();
         if old_text == text {
             return Ok(self.revision);
@@ -251,27 +299,27 @@ impl Editor {
             new_text: text.clone(),
         };
         self.replace_chars(start, end, &text);
-        self.undo.push(record);
+        self.undo.push_back(record);
         if self.undo.len() > HISTORY_LIMIT {
-            self.undo.remove(0);
+            self.undo.pop_front();
         }
         self.redo.clear();
         Ok(self.revision)
     }
 
     pub fn undo(&mut self) -> Option<u64> {
-        let record = self.undo.pop()?;
+        let record = self.undo.pop_back()?;
         let end = record.start_char + record.new_text.chars().count();
         self.replace_chars(record.start_char, end, &record.old_text);
-        self.redo.push(record);
+        self.redo.push_back(record);
         Some(self.revision)
     }
 
     pub fn redo(&mut self) -> Option<u64> {
-        let record = self.redo.pop()?;
+        let record = self.redo.pop_back()?;
         let end = record.start_char + record.old_text.chars().count();
         self.replace_chars(record.start_char, end, &record.new_text);
-        self.undo.push(record);
+        self.undo.push_back(record);
         Some(self.revision)
     }
 
@@ -305,29 +353,58 @@ impl Editor {
     }
 
     fn parse(&mut self) -> Result<Option<&Tree>, EditorError> {
-        if self.tree.is_some() {
-            return Ok(self.tree.as_ref());
-        }
         let Some(language_id) = self.language else {
             return Ok(None);
         };
+        if self.parse_attempted_revision == Some(self.revision) {
+            return self
+                .tree
+                .as_ref()
+                .map(Some)
+                .ok_or(EditorError::Parse(language_id.name()));
+        }
         let mut parser = Parser::new();
         parser
             .set_language(&language_id.language()?)
             .map_err(|_| EditorError::Grammar(language_id.name()))?;
-        self.tree = parser.parse(self.text(), None);
-        Ok(self.tree.as_ref())
+        let rope = &self.rope;
+        let parsed = parser.parse_with_options(
+            &mut |byte_offset, _| {
+                if byte_offset >= rope.len_bytes() {
+                    return "";
+                }
+                let (chunk, chunk_start, _, _) = rope.chunk_at_byte(byte_offset);
+                &chunk[byte_offset - chunk_start..]
+            },
+            self.tree.as_ref(),
+            None,
+        );
+        self.parse_attempted_revision = Some(self.revision);
+        match parsed {
+            Some(tree) => {
+                self.tree = Some(tree);
+                Ok(self.tree.as_ref())
+            }
+            None => {
+                self.tree = None;
+                Err(EditorError::Parse(language_id.name()))
+            }
+        }
     }
 
-    pub fn highlights(&mut self, start_line: usize, end_line: usize) -> Vec<HighlightSpan> {
+    pub fn highlights(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+    ) -> Result<Vec<HighlightSpan>, EditorError> {
         if start_line >= end_line || start_line >= self.line_count() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let start_byte = self.rope.line_to_byte(start_line);
         let end_line = end_line.min(self.line_count());
         let end_byte = self.rope.line_to_byte(end_line);
-        let Ok(Some(tree)) = self.parse() else {
-            return Vec::new();
+        let Some(tree) = self.parse()? else {
+            return Ok(Vec::new());
         };
         let mut byte_spans = Vec::new();
         collect_highlights(tree.root_node(), None, &mut byte_spans);
@@ -351,7 +428,7 @@ impl Editor {
             }
             spans.push(HighlightSpan { start, end, kind });
         }
-        spans
+        Ok(spans)
     }
 
     pub fn matching_bracket(&self, offset_utf16: usize) -> Option<usize> {
@@ -365,10 +442,19 @@ impl Editor {
             match value {
                 '(' | '[' | '{' => stack.push((value, index)),
                 ')' | ']' | '}' => {
-                    let (open, open_index) = stack.pop()?;
+                    let Some(&(open, open_index)) = stack.last() else {
+                        if index == target {
+                            return None;
+                        }
+                        continue;
+                    };
                     if !pairs(open, value) {
-                        return None;
+                        if index == target {
+                            return None;
+                        }
+                        continue;
                     }
+                    stack.pop();
                     if index == target {
                         return Some(self.char_to_utf16(open_index));
                     }
@@ -382,21 +468,14 @@ impl Editor {
         None
     }
 
-    pub fn foldable_lines(&mut self) -> Vec<usize> {
+    pub fn foldable_lines(&mut self) -> Result<Vec<usize>, EditorError> {
         let mut lines = HashSet::new();
-        if let Ok(Some(tree)) = self.parse() {
+        if let Some(tree) = self.parse()? {
             collect_folds(tree.root_node(), &mut lines);
-        } else {
-            for (index, line) in self.rope.lines().enumerate() {
-                let text: String = line.into();
-                if text.trim_end().ends_with('{') {
-                    lines.insert(index);
-                }
-            }
         }
         let mut lines: Vec<_> = lines.into_iter().collect();
         lines.sort_unstable();
-        lines
+        Ok(lines)
     }
 
     pub fn save(&mut self) -> Result<u64, EditorError> {
@@ -420,13 +499,17 @@ impl Editor {
         let temporary = parent.join(format!(
             ".{file_name}.dango-{}-{}.tmp",
             std::process::id(),
-            self.revision
+            NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let result = (|| {
-            let mut file = fs::File::create(&temporary).map_err(|source| EditorError::Io {
-                path: temporary.clone(),
-                source,
-            })?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(|source| EditorError::Io {
+                    path: temporary.clone(),
+                    source,
+                })?;
             if let Ok(metadata) = fs::metadata(&self.path) {
                 let permissions = metadata.permissions();
                 file.set_permissions(permissions)
@@ -450,19 +533,23 @@ impl Editor {
                 path: self.path.clone(),
                 source,
             })?;
+            #[cfg(unix)]
+            {
+                let directory = fs::File::open(parent).map_err(|source| EditorError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+                directory.sync_all().map_err(|source| EditorError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
             Ok(self.revision)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
         result
-    }
-}
-
-impl Drop for Editor {
-    fn drop(&mut self) {
-        self.undo.clear();
-        self.redo.clear();
     }
 }
 
@@ -667,7 +754,10 @@ mod tests {
         ] {
             let mut editor = Editor::open(path, text.into()).expect("open");
             assert!(
-                !editor.highlights(0, editor.line_count()).is_empty(),
+                !editor
+                    .highlights(0, editor.line_count())
+                    .expect("highlights")
+                    .is_empty(),
                 "no highlights for {path}"
             );
         }
@@ -676,7 +766,65 @@ mod tests {
     #[test]
     fn folds_a_block_starting_on_the_first_line() {
         let mut editor = editor("fn main() {\n    work();\n}\n");
-        assert!(editor.foldable_lines().contains(&0));
+        assert!(editor.foldable_lines().expect("folds").contains(&0));
+    }
+
+    #[test]
+    fn crlf_edits_never_leave_half_a_line_terminator() {
+        let mut editor = editor("a\r\nb");
+        editor.replace(1, 2, String::new()).expect("remove CR");
+        assert_eq!(editor.text(), "ab");
+        editor.undo();
+        assert_eq!(editor.text(), "a\r\nb");
+        editor.replace(2, 3, String::new()).expect("remove LF");
+        assert_eq!(editor.text(), "ab");
+        editor.undo();
+        editor
+            .replace(2, 2, "x".into())
+            .expect("insert before CRLF");
+        assert_eq!(editor.text(), "ax\r\nb");
+        editor.undo();
+        editor.replace(1, 3, String::new()).expect("remove pair");
+        assert_eq!(editor.text(), "ab");
+        editor.redo();
+        assert_eq!(editor.text(), "ab");
+    }
+
+    #[test]
+    fn unmatched_brackets_do_not_hide_later_pairs() {
+        let editor = editor(") fn main() { call(); }");
+        let open = editor.text().find('(').expect("open");
+        let close = editor.text()[open..].find(')').expect("close") + open;
+        assert_eq!(editor.matching_bracket(open), Some(close));
+        assert_eq!(editor.matching_bracket(close), Some(open));
+        assert_eq!(editor.matching_bracket(0), None);
+    }
+
+    #[test]
+    fn reparses_incrementally_after_unicode_edits_and_history() {
+        let mut editor = editor("fn main() {\n    let value = \"😀\";\n}\n");
+        editor
+            .highlights(0, editor.line_count())
+            .expect("initial parse");
+        let offset = editor.text().find("\"😀\"").expect("literal");
+        editor
+            .replace(offset, offset + 4, "\"世界\"".into())
+            .expect("edit");
+        assert!(editor
+            .highlights(0, editor.line_count())
+            .expect("reparse")
+            .iter()
+            .any(|span| span.kind == HighlightKind::String));
+        editor.undo();
+        assert!(editor.text().contains('😀'));
+        editor
+            .highlights(0, editor.line_count())
+            .expect("undo parse");
+        editor.redo();
+        assert!(editor.text().contains("世界"));
+        editor
+            .highlights(0, editor.line_count())
+            .expect("redo parse");
     }
 
     #[test]

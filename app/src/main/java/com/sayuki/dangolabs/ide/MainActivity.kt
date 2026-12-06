@@ -22,7 +22,21 @@ class MainActivity : ComponentActivity() {
     private var editorViewModel: IdeViewModel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        val splash = installSplashScreen()
+        splash.setOnExitAnimationListener { provider ->
+            val reduceMotion = android.provider.Settings.Global.getFloat(contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+            if (reduceMotion) {
+                provider.remove()
+            } else {
+                provider.view.animate()
+                    .alpha(0f)
+                    .scaleX(1.04f)
+                    .scaleY(1.04f)
+                    .setDuration(250L)
+                    .withEndAction(provider::remove)
+                    .start()
+            }
+        }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val model = ViewModelProvider(this)[IdeViewModel::class.java]

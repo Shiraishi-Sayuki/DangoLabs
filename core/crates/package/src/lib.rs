@@ -72,7 +72,7 @@ pub struct Package {
     pub url: String,
     pub sha256: String,
     pub size: u64,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repository: String,
 }
 
@@ -230,6 +230,24 @@ impl PackageManager {
                         message: format!("{} has an invalid SHA-256", package.name),
                     });
                 }
+                for (dependency, requirement) in &package.dependencies {
+                    validate_name(dependency).map_err(|_| PackageError::Repository {
+                        repository: repository.name.clone(),
+                        message: format!(
+                            "{} has an invalid dependency name: {dependency}",
+                            package.name
+                        ),
+                    })?;
+                    VersionReq::parse(requirement).map_err(|error| {
+                        PackageError::Repository {
+                            repository: repository.name.clone(),
+                            message: format!(
+                                "{} dependency {dependency} has an invalid version constraint {requirement:?}: {error}",
+                                package.name
+                            ),
+                        }
+                    })?;
+                }
                 package.repository = repository.name.clone();
                 if url::Url::parse(&package.url).is_err() {
                     package.url = format!("{base}/{}", package.url.trim_start_matches('/'));
@@ -296,6 +314,7 @@ impl PackageManager {
             .into_iter()
             .filter_map(|(name, version)| by_key.remove(&(name, version)))
             .collect();
+        validate_final_graph(&state, &selected_packages)?;
         self.install_selected(selected_packages, state, progress)
     }
 
@@ -480,19 +499,20 @@ impl PackageManager {
             return Ok(path);
         }
         let part = path.with_extension("tar.part");
-        let existing = fs::metadata(&part)
+        let mut offset = fs::metadata(&part)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
-        if existing > package.size {
+        if offset == package.size {
+            if verify_checksum(&part, &package.sha256)? {
+                fs::rename(&part, &path).map_err(|source| io(&path, source))?;
+                return Ok(path);
+            }
             fs::remove_file(&part).map_err(|source| io(&part, source))?;
+            offset = 0;
+        } else if offset > package.size {
+            fs::remove_file(&part).map_err(|source| io(&part, source))?;
+            offset = 0;
         }
-        let offset = if part.exists()
-            && part.metadata().map_err(|source| io(&part, source))?.len() <= package.size
-        {
-            part.metadata().map_err(|source| io(&part, source))?.len()
-        } else {
-            0
-        };
         read_url(&package.url, Some((&part, offset, package, progress)))?;
         if verify_checksum(&part, &package.sha256)? {
             fs::rename(&part, &path).map_err(|source| io(&path, source))?;
@@ -566,12 +586,13 @@ impl PackageManager {
         &self,
         progress: ProgressCallback,
     ) -> Result<Vec<InstalledPackage>, PackageError> {
-        let installed = self.list()?;
         let available = self.load_indices(&progress)?;
+        let _lock = self.lock()?;
+        let state = self.read_state()?;
         let mut selected = BTreeMap::new();
         let mut constraints = BTreeMap::new();
-        for package in installed {
-            let requirement = VersionReq::parse("*")
+        for package in state.packages.values() {
+            let requirement = VersionReq::parse(&format!(">={}", package.version))
                 .map_err(|error| PackageError::Constraint(error.to_string()))?;
             resolve(
                 &package.name,
@@ -585,14 +606,59 @@ impl PackageManager {
             .into_iter()
             .map(|package| ((package.name.clone(), package.version.clone()), package))
             .collect();
-        let packages = selected
+        let packages: Vec<Package> = selected
             .into_iter()
             .filter_map(|key| by_key.get(&key).cloned())
             .collect();
-        let _lock = self.lock()?;
-        let state = self.read_state()?;
+        validate_final_graph(&state, &packages)?;
         self.install_selected(packages, state, progress)
     }
+}
+
+fn validate_final_graph(state: &State, selected: &[Package]) -> Result<(), PackageError> {
+    let mut graph: BTreeMap<&str, (&Version, &BTreeMap<String, String>)> = state
+        .packages
+        .iter()
+        .map(|(name, package)| (name.as_str(), (&package.version, &package.dependencies)))
+        .collect();
+    for package in selected {
+        validate_name(&package.name)?;
+        if let Some(installed) = state.packages.get(&package.name) {
+            if package.version < installed.version {
+                return Err(PackageError::Dependency(format!(
+                    "Refusing to downgrade {} from {} to {}",
+                    package.name, installed.version, package.version
+                )));
+            }
+        }
+        graph.insert(&package.name, (&package.version, &package.dependencies));
+    }
+    for (name, (_, dependencies)) in &graph {
+        validate_name(name)?;
+        for (dependency, requirement) in dependencies.iter() {
+            validate_name(dependency).map_err(|_| {
+                PackageError::Dependency(format!(
+                    "{name} has an invalid dependency name: {dependency}"
+                ))
+            })?;
+            let requirement = VersionReq::parse(requirement).map_err(|error| {
+                PackageError::Dependency(format!(
+                    "{name} dependency {dependency} has an invalid version constraint {requirement:?}: {error}"
+                ))
+            })?;
+            let Some((dependency_version, _)) = graph.get(dependency.as_str()) else {
+                return Err(PackageError::Dependency(format!(
+                    "{name} requires {dependency}, but it is missing from the final package graph"
+                )));
+            };
+            if !requirement.matches(dependency_version) {
+                return Err(PackageError::Dependency(format!(
+                    "{name} requires {dependency} {requirement}, but the final package graph has {dependency_version}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve(
@@ -738,6 +804,12 @@ fn read_url(
         .send()
         .map_err(|error| PackageError::Network(error.to_string()))?;
     let status = response.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && offset > 0 {
+        if let Some((path, _, package, progress)) = destination {
+            fs::remove_file(path).map_err(|source| io(path, source))?;
+            return read_url(url, Some((path, 0, package, progress)));
+        }
+    }
     if !status.is_success() {
         return Err(PackageError::Network(format!("{url}: HTTP {status}")));
     }
@@ -893,6 +965,22 @@ pub fn no_progress() -> ProgressCallback {
 mod tests {
     use super::*;
 
+    fn package(name: &str, version: &str, dependencies: &[(&str, &str)]) -> Package {
+        Package {
+            name: name.into(),
+            version: Version::parse(version).expect("version"),
+            description: String::new(),
+            dependencies: dependencies
+                .iter()
+                .map(|(name, req)| ((*name).into(), (*req).into()))
+                .collect(),
+            url: String::new(),
+            sha256: "00".repeat(32),
+            size: 0,
+            repository: "test".into(),
+        }
+    }
+
     #[test]
     fn rejects_archive_traversal() {
         assert!(safe_relative(Path::new("../../system/bin")).is_err());
@@ -906,19 +994,6 @@ mod tests {
 
     #[test]
     fn resolves_dependencies_with_backtracking() {
-        let package = |name: &str, version: &str, dependencies: &[(&str, &str)]| Package {
-            name: name.into(),
-            version: Version::parse(version).expect("version"),
-            description: String::new(),
-            dependencies: dependencies
-                .iter()
-                .map(|(name, req)| ((*name).into(), (*req).into()))
-                .collect(),
-            url: String::new(),
-            sha256: "00".repeat(32),
-            size: 0,
-            repository: "test".into(),
-        };
         let packages = vec![
             package("app", "1.0.0", &[("a", "^1"), ("b", "^1")]),
             package("a", "1.1.0", &[("b", "=2.0.0")]),
@@ -938,6 +1013,57 @@ mod tests {
         .expect("resolve");
         assert_eq!(selected["a"], Version::new(1, 0, 0));
         assert_eq!(selected["b"], Version::new(1, 0, 0));
+    }
+
+    #[test]
+    fn package_repository_roundtrips_and_empty_repository_is_omitted() {
+        let mut package = package("tool", "1.2.3", &[]);
+        let value = serde_json::to_value(&package).expect("serialize");
+        assert_eq!(value["repository"], "test");
+        let decoded: Package = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(decoded.repository, "test");
+
+        package.repository.clear();
+        let value = serde_json::to_value(&package).expect("serialize empty");
+        assert!(value.get("repository").is_none());
+        let decoded: Package = serde_json::from_value(value).expect("deserialize index");
+        assert!(decoded.repository.is_empty());
+    }
+
+    #[test]
+    fn final_graph_rejects_missing_incompatible_and_downgraded_dependencies() {
+        let selected = vec![package("app", "1.0.0", &[("lib", "^2")])];
+        let error = validate_final_graph(&State::default(), &selected).expect_err("missing");
+        assert!(error
+            .to_string()
+            .contains("missing from the final package graph"));
+
+        let mut state = State::default();
+        state.packages.insert(
+            "lib".into(),
+            InstalledPackage {
+                name: "lib".into(),
+                version: Version::new(1, 0, 0),
+                repository: "test".into(),
+                dependencies: BTreeMap::new(),
+                files: Vec::new(),
+            },
+        );
+        let error = validate_final_graph(&state, &selected).expect_err("incompatible");
+        assert!(error.to_string().contains("requires lib ^2"));
+
+        state.packages.insert(
+            "app".into(),
+            InstalledPackage {
+                name: "app".into(),
+                version: Version::new(2, 0, 0),
+                repository: "test".into(),
+                dependencies: BTreeMap::new(),
+                files: Vec::new(),
+            },
+        );
+        let error = validate_final_graph(&state, &selected).expect_err("downgrade");
+        assert!(error.to_string().contains("Refusing to downgrade app"));
     }
 
     struct TestRepository {
@@ -965,7 +1091,17 @@ mod tests {
         }
 
         fn add(&mut self, name: &str, dependencies: BTreeMap<String, String>, content: &str) {
-            let relative = format!("{name}-1.0.0.tar");
+            self.add_version(name, "1.0.0", dependencies, content);
+        }
+
+        fn add_version(
+            &mut self,
+            name: &str,
+            version: &str,
+            dependencies: BTreeMap<String, String>,
+            content: &str,
+        ) {
+            let relative = format!("{name}-{version}.tar");
             let archive_path = self.repository.join(&relative);
             let file = fs::File::create(&archive_path).expect("archive");
             let mut archive = tar::Builder::new(file);
@@ -984,7 +1120,7 @@ mod tests {
             let bytes = fs::read(&archive_path).expect("read archive");
             self.packages.push(Package {
                 name: name.into(),
-                version: Version::new(1, 0, 0),
+                version: Version::parse(version).expect("version"),
                 description: "Integration test".into(),
                 dependencies,
                 url: relative,
@@ -1064,6 +1200,39 @@ mod tests {
     }
 
     #[test]
+    fn signed_indices_reject_invalid_dependency_names_and_constraints() {
+        let mut repository = TestRepository::new("invalid-dependency-name");
+        repository.add(
+            "app",
+            BTreeMap::from([("../lib".into(), "^1".into())]),
+            "app",
+        );
+        repository.sign();
+        let error = repository
+            .manager()
+            .install("app", None, no_progress())
+            .expect_err("invalid dependency name");
+        assert!(error
+            .to_string()
+            .contains("invalid dependency name: ../lib"));
+
+        let mut repository = TestRepository::new("invalid-dependency-constraint");
+        repository.add(
+            "app",
+            BTreeMap::from([("lib".into(), "not a requirement".into())]),
+            "app",
+        );
+        repository.sign();
+        let error = repository
+            .manager()
+            .install("app", None, no_progress())
+            .expect_err("invalid dependency constraint");
+        assert!(error
+            .to_string()
+            .contains("lib has an invalid version constraint"));
+    }
+
+    #[test]
     fn signature_and_checksum_failures_do_not_install_files() {
         let mut repository = TestRepository::new("verify");
         repository.add("tool", BTreeMap::new(), "payload");
@@ -1085,6 +1254,66 @@ mod tests {
         ));
         assert!(!repository.prefix.join("bin/tool").exists());
         assert!(manager.list().expect("state").is_empty());
+    }
+
+    #[test]
+    fn complete_valid_part_is_promoted_without_downloading() {
+        let mut repository = TestRepository::new("complete-part");
+        repository.add("tool", BTreeMap::new(), "complete payload");
+        repository.sign();
+        let manager = repository.manager();
+        let archive = fs::read(repository.repository.join("tool-1.0.0.tar")).expect("archive");
+        let part = repository.root.join("cache/tool-1.0.0.tar.part");
+        fs::write(&part, archive).expect("complete part");
+        manager
+            .install("tool", None, no_progress())
+            .expect("install complete part");
+        assert!(!part.exists());
+        assert!(repository.root.join("cache/tool-1.0.0.tar").exists());
+        assert_eq!(
+            fs::read_to_string(repository.prefix.join("bin/tool")).expect("payload"),
+            "complete payload"
+        );
+    }
+
+    #[test]
+    fn complete_corrupt_part_is_discarded_and_restarted() {
+        let mut repository = TestRepository::new("corrupt-part");
+        repository.add("tool", BTreeMap::new(), "replacement payload");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind server");
+        let address = listener.local_addr().expect("server address");
+        let archive_path = repository.repository.join("tool-1.0.0.tar");
+        let archive = fs::read(&archive_path).expect("archive bytes");
+        repository.packages[0].url = format!("http://{address}/tool.tar");
+        repository.sign();
+        let response_archive = archive.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 4096];
+            let count = stream.read(&mut request).expect("read request");
+            let request = String::from_utf8_lossy(&request[..count]);
+            assert!(!request.to_ascii_lowercase().contains("range:"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_archive.len()
+            )
+            .expect("headers");
+            stream.write_all(&response_archive).expect("body");
+        });
+        let manager = repository.manager();
+        let part = repository.root.join("cache/tool-1.0.0.tar.part");
+        let mut corrupt = archive;
+        corrupt[0] ^= 0xff;
+        fs::write(&part, corrupt).expect("corrupt complete part");
+        manager
+            .install("tool", None, no_progress())
+            .expect("restart corrupt part");
+        server.join().expect("server thread");
+        assert_eq!(
+            fs::read_to_string(repository.prefix.join("bin/tool")).expect("payload"),
+            "replacement payload"
+        );
     }
 
     #[test]

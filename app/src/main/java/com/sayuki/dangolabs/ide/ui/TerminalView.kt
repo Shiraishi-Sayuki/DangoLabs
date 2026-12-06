@@ -10,8 +10,15 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
@@ -150,9 +157,6 @@ fun TerminalPanel(controller: TerminalController) {
             }
             return@Column
         }
-        LaunchedEffect(active.id) {
-            if (active.exited.value != null) controller.create()
-        }
         TerminalExtraKeys(active, controller)
         val split = controller.sessions.firstOrNull { it.id == controller.splitId.value }
         Row(Modifier.fillMaxSize()) {
@@ -211,6 +215,25 @@ private fun TerminalSurface(session: TerminalSession, controller: TerminalContro
     }
     val cellWidth = remember { paint.measureText("M") }
     val cellHeight = paint.fontMetrics.let { it.descent - it.ascent }
+    val reduceMotion = LocalReduceMotion.current
+    val bell = remember(session.id) { Animatable(0f) }
+    val bellCount = session.snapshot.value?.bell_count
+    LaunchedEffect(bellCount, reduceMotion) {
+        if (bellCount != null && bellCount > 0 && !reduceMotion) {
+            bell.snapTo(0.8f)
+            bell.animateTo(0f, tween(350))
+        }
+    }
+    val cursorAlpha = if (reduceMotion) 0.75f else {
+        val transition = rememberInfiniteTransition(label = "terminal-cursor")
+        val alpha by transition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(tween(530), RepeatMode.Reverse),
+            label = "terminal-cursor-alpha",
+        )
+        alpha
+    }
     val inputView = remember(session.id) {
         TerminalInputView(context) { controller.write(session, it) }.apply {
             setOnClickListener {
@@ -219,7 +242,7 @@ private fun TerminalSurface(session: TerminalSession, controller: TerminalContro
             }
         }
     }
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize().border(2.dp, colors.accent.copy(alpha = bell.value))) {
         Canvas(
             Modifier.fillMaxSize().onSizeChanged { dimensions ->
                 controller.resize(session, (dimensions.width / cellWidth).toInt().coerceAtLeast(2), (dimensions.height / cellHeight).toInt().coerceAtLeast(2))
@@ -249,7 +272,7 @@ private fun TerminalSurface(session: TerminalSession, controller: TerminalContro
                 if (snapshot.cursor_visible) {
                     val x = snapshot.cursor_col * cellWidth
                     val y = snapshot.cursor_row * cellHeight
-                    drawRect(colors.accent.copy(alpha = 0.75f), topLeft = androidx.compose.ui.geometry.Offset(x, y), size = androidx.compose.ui.geometry.Size(cellWidth, cellHeight))
+                    drawRect(colors.accent.copy(alpha = cursorAlpha), topLeft = androidx.compose.ui.geometry.Offset(x, y), size = androidx.compose.ui.geometry.Size(cellWidth, cellHeight))
                 }
             }
         }
@@ -264,7 +287,8 @@ private fun TerminalSurface(session: TerminalSession, controller: TerminalContro
             IconButton(onClick = { clipboard.getText()?.text?.let { controller.write(session, it) } }) { Icon(Icons.Default.ContentPaste, "Paste", tint = colors.foreground) }
         }
         session.exited.value?.let { exit ->
-            Text("Process exited (${exit.code}) · tap + to restart", color = colors.warning, modifier = Modifier.align(Alignment.BottomCenter).background(colors.panel).padding(8.dp))
+            val status = exit.signal?.let { "signal $it" } ?: "code ${exit.code}"
+            Text("Process exited ($status) · tap + for a new shell", color = colors.warning, modifier = Modifier.align(Alignment.BottomCenter).background(colors.panel).padding(8.dp))
         }
     }
 }

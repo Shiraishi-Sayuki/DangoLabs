@@ -49,10 +49,10 @@ All native calls are blocking and dispatched off Android's main thread. Opaque n
 ## Implemented feature map
 
 - Editor: tabs, split editors, rope edits, undo/redo, Unicode-safe regex/literal search and replacement, go-to-line, Tree-sitter grammars for the requested languages, bracket matching, folding projection, multi-cursor insertion, line numbers, minimap, pinch zoom, touch extra keys, configurable hardware shortcuts.
-- Terminal: real PTY child shells, multiple tabs and a split pane, xterm-256color/true-color cells, bounded scrollback/transcript, copy/paste, resize, soft/hardware/touch keyboard input, private `$HOME`/`$PREFIX`/`$PATH`, Android toybox links, and transcript/session restore with fresh processes after process death.
-- Packages: `dango install/remove/update/upgrade/search/list/info`, signed indexes, SHA-256 verification, semver dependency backtracking, resumable HTTP downloads, safe tar extraction, transactional install/remove with rollback, GUI package management, and a generated example repository.
+- Terminal: real PTY child shells, multiple tabs and a split pane, xterm-256color/true-color cells, bounded scrollback/transcript, copy/paste, resize, soft/hardware/touch keyboard input, private `$HOME`/`$PREFIX`/`$PATH`, Android toybox links, revision-gated snapshots, cursor/bell effects, and transcript/session restore with fresh processes after process death.
+- Packages: `dango install/remove/update/upgrade/search/list/info`, signed indexes, SHA-256 verification, semver dependency backtracking, final-graph/no-downgrade checks, resumable HTTP downloads with byte progress, safe tar extraction, transactional install/remove with rollback, GUI package management, and a deterministic example repository.
 - Development: project templates, build runners, compiler problem parsing, real Git CLI operations, and JSON-RPC LSP initialization/diagnostics/definition for rust-analyzer, Kotlin, clangd, pyright and TypeScript.
-- Workspace: local file operations and drag/drop, global search, SAF tree import, persisted settings/tabs/splits/terminal transcripts, adaptive compact/tablet layouts.
+- Workspace: local file operations and drag/drop, single-pass generation-safe global search, SAF tree import/write-back, persisted settings/tabs/splits/dirty drafts/terminal transcripts, and adaptive compact/tablet layouts with configurable panel/sidebar positions.
 - UX: VS Code layout and named themes, VS Code color/token import, JetBrains Mono/Fira Code and custom TTF/OTF fonts, raw `settings.json`, Material You, accent/density/font settings, motion controls, generated adaptive/monochrome branding.
 
 See `docs/JNI_CONTRACT.md`, `docs/REPRODUCIBLE_BUILDS.md`, `docs/LIMITATIONS.md`, and `packages/example-repo/README.md`.

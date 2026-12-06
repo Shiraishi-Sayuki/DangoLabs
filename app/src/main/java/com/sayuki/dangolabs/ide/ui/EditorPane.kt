@@ -1,5 +1,8 @@
 package com.sayuki.dangolabs.ide.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -140,7 +143,8 @@ fun EditorPane(model: IdeViewModel, document: EditorDocument, modifier: Modifier
     val folded = remember(document.id) { mutableStateListOf<Int>() }
     var showFind by remember(document.id) { mutableStateOf(false) }
     var showGoTo by remember(document.id) { mutableStateOf(false) }
-    var fontSize by remember(document.id) { mutableStateOf(model.settings.fontSize) }
+    var zoom by remember(document.id) { mutableStateOf(1f) }
+    val fontSize = model.settings.fontSize * zoom
     var layout by remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
     var matchingBracket by remember { mutableIntStateOf(-1) }
     val font = remember(model.settings.fontFamily, model.settings.customFontPath) {
@@ -154,7 +158,7 @@ fun EditorPane(model: IdeViewModel, document: EditorDocument, modifier: Modifier
     }
     val numberPaint = remember { android.graphics.Paint().apply { isAntiAlias = true } }
     val transformation = remember(document.text.text, document.highlights, folded.toList(), colors) {
-        FoldHighlightTransformation(document.text.text, document.highlights, folded, colors.syntax)
+        FoldHighlightTransformation(document.highlights, folded, colors.syntax)
     }
     LaunchedEffect(document.revision, document.text.selection) {
         val cursor = document.text.selection.start
@@ -181,8 +185,8 @@ fun EditorPane(model: IdeViewModel, document: EditorDocument, modifier: Modifier
                 }
             }
             Box(Modifier.weight(1f).fillMaxHeight().pointerInput(document.id) {
-                detectTransformGestures { _, _, zoom, _ ->
-                    fontSize = (fontSize * zoom).coerceIn(8f, 36f)
+                detectTransformGestures { _, _, zoomChange, _ ->
+                    zoom = (zoom * zoomChange).coerceIn(8f / model.settings.fontSize, 36f / model.settings.fontSize)
                 }
             }) {
                 BasicTextField(
@@ -199,6 +203,12 @@ fun EditorPane(model: IdeViewModel, document: EditorDocument, modifier: Modifier
                             when {
                                 matchesShortcut(event, model.settings.keybindings["save"] ?: "ctrl+s") -> { model.save(document); true }
                                 matchesShortcut(event, model.settings.keybindings["find"] ?: "ctrl+f") -> { showFind = true; true }
+                                matchesShortcut(event, model.settings.keybindings["close"] ?: "ctrl+w") -> { model.requestClose(document); true }
+                                event.key == Key.Tab && !event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed -> {
+                                    val selection = document.text.selection
+                                    model.updateWithCursors(document, TextFieldValue(document.text.text.replaceRange(selection.start, selection.end, "\t"), TextRange(selection.start + 1)), emptyList()) {}
+                                    true
+                                }
                                 matchesShortcut(event, model.settings.keybindings["goToLine"] ?: "ctrl+g") -> { showGoTo = true; true }
                                 matchesShortcut(event, if (event.isShiftPressed) model.settings.keybindings["redo"] ?: "ctrl+shift+z" else model.settings.keybindings["undo"] ?: "ctrl+z") -> { scope.launch { if (event.isShiftPressed) document.redo() else document.undo() }; true }
                                 matchesShortcut(event, model.settings.keybindings["redo"] ?: "ctrl+y") -> { scope.launch { document.redo() }; true }
@@ -206,7 +216,9 @@ fun EditorPane(model: IdeViewModel, document: EditorDocument, modifier: Modifier
                                     val selected = document.text.text.substring(document.text.selection.start, document.text.selection.end)
                                     if (selected.isNotEmpty()) {
                                         val next = document.text.text.indexOf(selected, document.text.selection.end)
-                                        if (next >= 0) additionalCursors += next
+                                        if (next >= 0 && !(next > 0 && next < document.text.text.length && document.text.text[next - 1].isHighSurrogate() && document.text.text[next].isLowSurrogate())) {
+                                            additionalCursors += next
+                                        }
                                     }
                                     true
                                 }
@@ -218,7 +230,7 @@ fun EditorPane(model: IdeViewModel, document: EditorDocument, modifier: Modifier
                                     val column = cursor - (before.lastIndexOf('\n') + 1)
                                     val target = if (event.key == Key.DirectionDown) line + 1 else line - 1
                                     if (target in lines.indices) {
-                                        val offset = lines.take(target).sumOf { it.length + 1 } + column.coerceAtMost(lines[target].length)
+                                        val offset = lines.take(target).sumOf { it.length + 1 } + column.coerceAtMost(lines[target].removeSuffix("\r").length)
                                         if (offset !in additionalCursors) additionalCursors += offset
                                     }
                                     true
@@ -248,7 +260,11 @@ fun EditorPane(model: IdeViewModel, document: EditorDocument, modifier: Modifier
                     }
                 }
             }
-            if (model.settings.showMinimap) Minimap(document, colors, scroll)
+            AnimatedVisibility(
+                model.settings.showMinimap,
+                enter = fadeIn(animationSpec = motionSpec()),
+                exit = fadeOut(animationSpec = motionSpec()),
+            ) { Minimap(document, colors, scroll, fontSize) }
         }
         ExtraKeys(document, model, secondary) { additionalCursors.clear() }
         if (folded.isNotEmpty()) {
@@ -267,7 +283,7 @@ fun EditorPane(model: IdeViewModel, document: EditorDocument, modifier: Modifier
             onDismissRequest = { showGoTo = false },
             title = { Text("Go to line") },
             text = { OutlinedTextField(value, { value = it.filter(Char::isDigit) }, label = { Text("Line number") }, singleLine = true) },
-            confirmButton = { TextButton(onClick = { value.toIntOrNull()?.let { model.goToLine(it) }; showGoTo = false; focus.requestFocus() }) { Text("Go") } },
+            confirmButton = { TextButton(onClick = { value.toIntOrNull()?.let { model.goToLine(document, it) }; showGoTo = false; focus.requestFocus() }) { Text("Go") } },
             dismissButton = { TextButton(onClick = { showGoTo = false }) { Text("Cancel") } },
         )
     }
@@ -318,17 +334,49 @@ private fun FindBar(model: IdeViewModel, document: EditorDocument, close: () -> 
 @Composable
 private fun ExtraKeys(document: EditorDocument, model: IdeViewModel, secondary: Boolean, onEscape: () -> Unit) {
     val colors = LocalIdeColors.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    var ctrl by remember(document.id) { mutableStateOf(false) }
+    fun replaceSelection(insert: String) {
+        val selection = document.text.selection
+        model.updateWithCursors(
+            document,
+            TextFieldValue(
+                document.text.text.replaceRange(selection.start, selection.end, insert),
+                TextRange(selection.start + insert.length),
+            ),
+            emptyList(),
+        ) {}
+    }
     Row(Modifier.fillMaxWidth().height(38.dp).background(colors.sidebar).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-        listOf("Tab" to "\t", "Esc" to "", "←" to "", "↓" to "", "↑" to "", "→" to "", "(" to "(", ")" to ")", "[" to "[", "]" to "]", "{" to "{", "}" to "}", "\"" to "\"", "/" to "/").forEach { (label, insert) ->
-            Text(label, color = colors.foreground, modifier = Modifier.clickable {
-                when (label) {
-                    "Esc" -> onEscape()
-                    "←", "→", "↑", "↓" -> moveCaret(document, label)
-                    else -> model.updateWithCursors(document, TextFieldValue(document.text.text.replaceRange(document.text.selection.start, document.text.selection.end, insert), TextRange(document.text.selection.start + insert.length)), emptyList()) {}
+        listOf("Tab" to "\t", "Esc" to "", "Ctrl" to "", "A" to "A", "C" to "C", "V" to "V", "X" to "X", "Z" to "Z", "Y" to "Y", "←" to "", "↓" to "", "↑" to "", "→" to "", "(" to "(", ")" to ")", "[" to "[", "]" to "]", "{" to "{", "}" to "}", "\"" to "\"", "/" to "/").forEach { (label, insert) ->
+            Text(label, color = if (label == "Ctrl" && ctrl) colors.accent else colors.foreground, modifier = Modifier.clickable {
+                if (label == "Ctrl") {
+                    ctrl = !ctrl
+                } else if (ctrl) {
+                    val selection = document.text.selection
+                    when (label) {
+                        "A" -> document.setSelection(TextRange(0, document.text.text.length))
+                        "C", "X" -> {
+                            if (!selection.collapsed) clipboard.setText(AnnotatedString(document.text.text.substring(selection.start, selection.end)))
+                            if (label == "X" && !selection.collapsed) replaceSelection("")
+                        }
+                        "V" -> clipboard.getText()?.text?.let { replaceSelection(it) }
+                        "Z" -> scope.launch { document.undo() }
+                        "Y" -> scope.launch { document.redo() }
+                        else -> Unit
+                    }
+                    ctrl = false
+                } else {
+                    when (label) {
+                        "Esc" -> onEscape()
+                        "←", "→", "↑", "↓" -> moveCaret(document, label)
+                        else -> replaceSelection(insert)
+                    }
                 }
             }.padding(horizontal = 12.dp, vertical = 8.dp), fontSize = 13.sp)
         }
-        Text("Ctrl+S", color = colors.accent, modifier = Modifier.clickable { model.save(document) }.padding(12.dp), fontSize = 12.sp)
+        Text("Ctrl+S", color = colors.accent, modifier = Modifier.clickable { model.save(document); ctrl = false }.padding(12.dp), fontSize = 12.sp)
     }
 }
 
@@ -344,20 +392,22 @@ private fun moveCaret(document: EditorDocument, direction: String) {
             val lines = text.lines()
             val line = text.substring(0, current).count { it == '\n' }
             val targetLine = if (direction == "↑") line - 1 else line + 1
-            if (targetLine !in lines.indices) current else lines.take(targetLine).sumOf { it.length + 1 } + column.coerceAtMost(lines[targetLine].length)
+            if (targetLine !in lines.indices) current else lines.take(targetLine).sumOf { it.length + 1 } + column.coerceAtMost(lines[targetLine].removeSuffix("\r").length)
         }
     }
     document.setSelection(TextRange(target))
 }
 
 @Composable
-private fun Minimap(document: EditorDocument, colors: IdeColors, scroll: androidx.compose.foundation.ScrollState) {
+private fun Minimap(document: EditorDocument, colors: IdeColors, scroll: androidx.compose.foundation.ScrollState, fontSize: Float) {
     val scope = rememberCoroutineScope()
-    Canvas(Modifier.width(74.dp).fillMaxHeight().background(colors.sidebar).pointerInput(document.revision) {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val lineHeight = with(density) { (fontSize * 1.55f).sp.toPx() }
+    Canvas(Modifier.width(74.dp).fillMaxHeight().background(colors.sidebar).pointerInput(document.revision, lineHeight) {
         detectTapGestures { offset ->
             val lines = document.text.text.lines()
             val target = ((offset.y / size.height) * lines.size).roundToInt().coerceIn(0, lines.lastIndex)
-            scope.launch { scroll.scrollTo((target * 22)) }
+            scope.launch { scroll.scrollTo((target * lineHeight).roundToInt()) }
         }
     }) {
         val lines = document.text.text.lines()
@@ -370,12 +420,12 @@ private fun Minimap(document: EditorDocument, colors: IdeColors, scroll: android
 }
 
 private class FoldHighlightTransformation(
-    private val original: String,
     private val highlights: List<com.sayuki.dangolabs.ide.HighlightSpan>,
     private val foldedLines: List<Int>,
     private val syntax: Map<String, Color>,
 ) : VisualTransformation {
     override fun filter(text: AnnotatedString): TransformedText {
+        val original = text.text
         val lines = original.lines()
         val starts = IntArray(lines.size + 1)
         for (index in lines.indices) starts[index + 1] = starts[index] + lines[index].length + 1
@@ -386,6 +436,9 @@ private class FoldHighlightTransformation(
             val start = starts[line] + lines[line].length
             val end = starts[closing].coerceAtLeast(start)
             if (end > start) start to end else null
+        }.fold(mutableListOf<Pair<Int, Int>>()) { ranges, range ->
+            if (ranges.lastOrNull()?.second?.let { range.first >= it } != false) ranges += range
+            ranges
         }
         fun mapping(offset: Int): Int {
             var transformed = offset

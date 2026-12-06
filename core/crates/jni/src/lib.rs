@@ -1,5 +1,5 @@
 use dango_editor::Editor;
-use dango_package::{no_progress, PackageConfig, PackageManager, Repository};
+use dango_package::{PackageConfig, PackageManager, ProgressCallback, Repository};
 use dango_terminal::{TerminalConfig, TerminalManager};
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::{jboolean, jbyte, jint, jintArray, jlong, JNI_FALSE};
@@ -263,7 +263,8 @@ pub extern "system" fn Java_com_sayuki_dangolabs_ide_NativeBridge_editorHighligh
         }
         let spans = editor(handle)?
             .lock()
-            .highlights(start_line as usize, end_line as usize);
+            .highlights(start_line as usize, end_line as usize)
+            .map_err(|error| error.to_string())?;
         let json = serde_json::to_string(&spans).map_err(|error| error.to_string())?;
         Ok(Some(json))
     });
@@ -295,7 +296,10 @@ pub extern "system" fn Java_com_sayuki_dangolabs_ide_NativeBridge_editorFoldable
     handle: jlong,
 ) -> jintArray {
     boundary(&mut env, std::ptr::null_mut(), |env| {
-        let lines = editor(handle)?.lock().foldable_lines();
+        let lines = editor(handle)?
+            .lock()
+            .foldable_lines()
+            .map_err(|error| error.to_string())?;
         let lines = lines
             .into_iter()
             .map(|line| jint::try_from(line).map_err(|_| "Line number overflow".to_owned()))
@@ -327,7 +331,17 @@ pub extern "system" fn Java_com_sayuki_dangolabs_ide_NativeBridge_editorSave(
 static TERMINALS: LazyLock<TerminalManager> = LazyLock::new(TerminalManager::new);
 static PACKAGES: LazyLock<Mutex<HashMap<u64, Arc<PackageManager>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static PACKAGE_PROGRESS: LazyLock<Mutex<HashMap<u64, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_PACKAGE: AtomicU64 = AtomicU64::new(1);
+
+fn progress_callback(handle: u64) -> ProgressCallback {
+    Arc::new(move |progress| {
+        if let Ok(json) = serde_json::to_string(&progress) {
+            PACKAGE_PROGRESS.lock().insert(handle, json);
+        }
+    })
+}
 
 fn package(handle: jlong) -> Result<Arc<PackageManager>, String> {
     if handle <= 0 {
@@ -407,6 +421,23 @@ pub extern "system" fn Java_com_sayuki_dangolabs_ide_TerminalBridge_terminalResi
             .resize(handle as u64, columns, rows)
             .map_err(|error| error.to_string())
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sayuki_dangolabs_ide_TerminalBridge_terminalRevision(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jlong {
+    boundary(&mut env, -1, |_env| {
+        if handle <= 0 {
+            return Err("Invalid terminal handle".into());
+        }
+        let revision = TERMINALS
+            .revision(handle as u64)
+            .map_err(|error| error.to_string())?;
+        jlong::try_from(revision).map_err(|_| "Terminal revision overflow".into())
+    })
 }
 
 #[no_mangle]
@@ -508,6 +539,7 @@ pub extern "system" fn Java_com_sayuki_dangolabs_ide_PackageBridge_packageOpen(
             return Err("Package handle space exhausted".into());
         }
         PACKAGES.lock().insert(id, Arc::new(manager));
+        PACKAGE_PROGRESS.lock().remove(&id);
         Ok(id as jlong)
     })
 }
@@ -575,7 +607,11 @@ pub extern "system" fn Java_com_sayuki_dangolabs_ide_PackageBridge_packageInstal
             Some(string(env, constraint)?)
         };
         let installed = package(handle)?
-            .install(&name, constraint.as_deref(), no_progress())
+            .install(
+                &name,
+                constraint.as_deref(),
+                progress_callback(handle as u64),
+            )
             .map_err(|error| error.to_string())?;
         Ok(Some(json_string(&installed)?))
     });
@@ -605,9 +641,31 @@ pub extern "system" fn Java_com_sayuki_dangolabs_ide_PackageBridge_packageUpgrad
 ) -> jni::sys::jstring {
     let value = boundary(&mut env, None, |_env| {
         let installed = package(handle)?
-            .upgrade(no_progress())
+            .upgrade(progress_callback(handle as u64))
             .map_err(|error| error.to_string())?;
         Ok(Some(json_string(&installed)?))
+    });
+    value.map_or(std::ptr::null_mut(), |json| new_string(&mut env, json))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_sayuki_dangolabs_ide_PackageBridge_packageProgress(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jni::sys::jstring {
+    let value = boundary(&mut env, None, |_env| {
+        if handle <= 0 {
+            return Err("Invalid package manager handle".into());
+        }
+        package(handle)?;
+        Ok(Some(
+            PACKAGE_PROGRESS
+                .lock()
+                .get(&(handle as u64))
+                .cloned()
+                .unwrap_or_default(),
+        ))
     });
     value.map_or(std::ptr::null_mut(), |json| new_string(&mut env, json))
 }
@@ -622,6 +680,7 @@ pub extern "system" fn Java_com_sayuki_dangolabs_ide_PackageBridge_packageClose(
         if handle <= 0 || PACKAGES.lock().remove(&(handle as u64)).is_none() {
             return Err("Package manager is already closed".into());
         }
+        PACKAGE_PROGRESS.lock().remove(&(handle as u64));
         Ok(())
     });
 }

@@ -1,6 +1,6 @@
 # Rust/JNI contract
 
-All native calls are blocking and must be invoked from Kotlin worker threads, never Android's main thread. Handles are opaque non-zero pointers owned by Rust. `close` is idempotent only when the caller guarantees no concurrent use; each handle has exactly one owner. Native exceptions are surfaced as `IllegalStateException` for invalid handles/operations and `IllegalArgumentException` for malformed input.
+All native calls are blocking and must be invoked from Kotlin worker threads, never Android's main thread. Handles are opaque non-zero numeric IDs owned by Rust registries. Each handle has exactly one owner and is closed once after concurrent users stop. Native operation, malformed-input, and closed-handle failures throw `IllegalStateException`; Java allocation failures throw `OutOfMemoryError`. Every JNI entry point catches Rust panics before returning to the JVM.
 
 Editor offsets are **UTF-16 code-unit offsets**, matching Kotlin/Android. Rust converts them to rope character offsets without splitting surrogate pairs. Search match offsets are UTF-16. Tabs in text are never expanded by the core.
 
@@ -27,3 +27,7 @@ object NativeBridge {
 `HighlightSpan` JSON fields: `start` and `end` (absolute UTF-16 offsets), `kind` (`keyword`, `string`, `comment`, `number`, `type`, `function`, `property`, `operator`, `punctuation`, `variable`, `tag`, `attribute`). Highlighting never changes text semantics and is best-effort when a grammar is unavailable.
 
 Native terminals and package operations use separate opaque handles; their public Kotlin APIs are defined alongside their implementations. No native global mutable editor state is exposed.
+
+`TerminalBridge.terminalRevision(handle): Long` returns the current atomic parser revision. Pollers compare it before calling `terminalSnapshot`, avoiding full-screen JSON copies for unchanged frames. `terminalSnapshot` returns the native-clamped `scroll_offset`, which callers must use as the next scroll position.
+
+`PackageBridge.packageProgress(handle): String` returns the latest progress JSON or an empty string. Events have a snake-case `type` (`refresh`, `resolving`, `downloading`, `installing`, or `complete`) and optional `repository`, `package`, `downloaded`, and `total` fields. Progress is stored per handle in Rust; reader threads never call into the JVM. Install and upgrade operations replace `no_progress()` with this event bridge.

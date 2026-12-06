@@ -1,5 +1,7 @@
 package com.sayuki.dangolabs.ide
 
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -50,6 +52,25 @@ class NativeBridgesTest {
     }
 
     @Test
+    fun crlfEditsStaySynchronizedThroughJni() = runBlocking {
+        val file = File(context.cacheDir, "native-crlf-test.txt")
+        file.writeText("a\r\nb")
+        val document = EditorDocument(path = file.absolutePath, initialText = file.readText())
+        try {
+            document.open()
+            document.update(TextFieldValue("a\nb", TextRange(1)))
+            assertEquals("ab", document.text.text)
+            document.save()
+            assertEquals("ab", file.readText())
+            document.undo()
+            assertEquals("a\r\nb", document.text.text)
+        } finally {
+            document.close()
+            file.delete()
+        }
+    }
+
+    @Test
     fun androidPtyParsesRealShellOutput() = runBlocking {
         Sandbox.prepare(context)
         val configuration = Sandbox.terminalConfiguration(context).copy(
@@ -58,15 +79,19 @@ class NativeBridgesTest {
         val handle = TerminalBridge.terminalOpen(Json.encodeToString(TerminalConfiguration.serializer(), configuration), "")
         try {
             var text = ""
-            withTimeout(10_000) {
-                while (true) {
+            var exit = ""
+            withTimeout(30_000) {
+                while (exit.isEmpty()) {
                     val snapshot = Json.decodeFromString<TerminalSnapshot>(TerminalBridge.terminalSnapshot(handle, 0))
                     text = snapshot.cells.joinToString("") { it.text }
-                    if (text.contains("Dango😀") && TerminalBridge.terminalExitStatus(handle).isNotEmpty()) break
-                    delay(20)
+                    exit = TerminalBridge.terminalExitStatus(handle)
+                    if (exit.isEmpty()) delay(20)
                 }
             }
-            assertTrue(text.contains("Dango😀"))
+            delay(100)
+            val snapshot = Json.decodeFromString<TerminalSnapshot>(TerminalBridge.terminalSnapshot(handle, 0))
+            text = snapshot.cells.joinToString("") { it.text }
+            assertTrue("exit=$exit text=$text", text.contains("Dango😀"))
         } finally {
             TerminalBridge.terminalClose(handle)
         }

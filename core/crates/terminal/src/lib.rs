@@ -24,6 +24,8 @@ pub enum TerminalError {
     InvalidDimensions,
     #[error("A shell executable is required")]
     MissingExecutable,
+    #[error("A shell working directory is required")]
+    MissingWorkingDirectory,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,7 +153,7 @@ impl TerminalManager {
             command.arg(argument);
         }
         if config.cwd.as_os_str().is_empty() {
-            return Err(TerminalError::MissingExecutable);
+            return Err(TerminalError::MissingWorkingDirectory);
         }
         command.cwd(&config.cwd);
         for (name, value) in &config.env {
@@ -256,6 +258,10 @@ impl TerminalManager {
         session.parser.lock().set_size(rows, cols);
         session.revision.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    pub fn revision(&self, id: u64) -> Result<u64, TerminalError> {
+        Ok(self.session(id)?.revision.load(Ordering::Acquire))
     }
 
     pub fn read_snapshot(
